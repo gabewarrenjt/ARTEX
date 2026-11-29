@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryState } from "@/hooks/use-query-state";
+
 import * as React from "react";
 
 import Link from "next/link";
@@ -225,7 +227,7 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const [tab, setTab] = useQueryState("tab", "sessions", TABS.map((tab) => tab.value));
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
@@ -300,6 +302,17 @@ function TaskDetailInner() {
       toast.success(next ? t("Exploration paused") : t("Exploration resumed"));
     } catch (e) {
       toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
+    }
+  }
+
+  async function extendTaskTimeout(seconds: number) {
+    if (!task || ["done", "failed", "timeout"].includes(task.status)) return;
+    try {
+      await api.extendTask(id, seconds);
+      toast.success(t("Task extended by +{minutes}m", { minutes: Math.round(seconds / 60) }));
+      load();
+    } catch (e) {
+      toast.error(t("Extend failed: {error}", { error: (e as Error).message }));
     }
   }
 
@@ -412,6 +425,9 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
+          <Button size="sm" variant="outline" onClick={() => void extendTaskTimeout(900)} disabled={terminal} title={t("Extend task timeout by 15 minutes")}>
+            {t("+15m")}
+          </Button>
           <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
             {controlIcon}
             {controlLabel}
