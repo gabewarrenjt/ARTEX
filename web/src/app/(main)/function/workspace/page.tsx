@@ -1,5 +1,7 @@
 "use client";
 
+import { useQueryState } from "@/hooks/use-query-state";
+
 import * as React from "react";
 import {
   DownloadIcon,
@@ -40,26 +42,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { formatBytes, formatShortDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
-import { intlLocale, t } from "@/i18n";
-
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
-}
-function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleString(intlLocale, {
-    year: "2-digit",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+import { t } from "@/i18n";
 
 type EditState = {
   file: WorkspaceFile;
@@ -69,7 +56,7 @@ type EditState = {
 };
 
 export default function WorkspacePage() {
-  const [path, setPath] = React.useState("");
+  const [path, setPath] = useQueryState("path", "");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [edit, setEdit] = React.useState<EditState | null>(null);
@@ -77,24 +64,26 @@ export default function WorkspacePage() {
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
+  const loadSequence = React.useRef(0);
   const load = React.useCallback(
     (p: string) => {
+      const sequence = ++loadSequence.current;
       setLoading(true);
       api
         .workspaceList(p)
         .then((r) => {
-          setEntries(r.entries);
-          setPath(r.path);
+          if (sequence === loadSequence.current) setEntries(r.entries);
         })
         .catch((e) => toast.error(t("Failed to read directory: {error}", { error: (e as Error).message })))
-        .finally(() => setLoading(false));
+        .finally(() => { if (sequence === loadSequence.current) setLoading(false); });
     },
     [],
   );
 
   React.useEffect(() => {
-    load("");
-  }, [load]);
+    load(path);
+    return () => { loadSequence.current++; };
+  }, [load, path]);
 
   const crumbs = React.useMemo(() => {
     const parts = path ? path.split("/") : [];
@@ -184,7 +173,7 @@ export default function WorkspacePage() {
               {i > 0 && <span className="text-muted-foreground">/</span>}
               <button
                 type="button"
-                onClick={() => load(c.path)}
+                onClick={() => setPath(c.path)}
                 className={cn(
                   "max-w-[160px] truncate rounded px-1.5 py-0.5 hover:bg-accent",
                   i === crumbs.length - 1 ? "text-foreground font-medium" : "text-muted-foreground",
@@ -239,7 +228,7 @@ export default function WorkspacePage() {
                   <TableCell>
                     <button
                       type="button"
-                      onClick={() => (e.dir ? load(e.path) : openFile(e))}
+                      onClick={() => (e.dir ? setPath(e.path) : openFile(e))}
                       className="flex items-center gap-2 text-left hover:underline"
                     >
                       {e.dir ? (
@@ -251,9 +240,11 @@ export default function WorkspacePage() {
                     </button>
                   </TableCell>
                   <TableCell className="text-muted-foreground text-right font-mono text-xs">
-                    {e.dir ? "—" : fmtSize(e.size)}
+                    {e.dir ? "—" : formatBytes(e.size)}
                   </TableCell>
-                  <TableCell className="text-muted-foreground text-xs">{fmtTime(e.mtime)}</TableCell>
+                  <TableCell className="text-muted-foreground text-xs">
+                    {formatShortDateTime(e.mtime, { year: true, seconds: false })}
+                  </TableCell>
                   <TableCell>
                     <div className="flex items-center justify-end gap-1">
                       {!e.dir && (
@@ -303,7 +294,7 @@ export default function WorkspacePage() {
                     {edit.file.path}
                   </span>
                 </SheetTitle>
-                <span className="text-muted-foreground text-xs">{fmtSize(edit.file.size)}</span>
+                <span className="text-muted-foreground text-xs">{formatBytes(edit.file.size)}</span>
               </SheetHeader>
 
               {edit.file.binary || edit.file.too_large ? (
