@@ -31,8 +31,8 @@ import (
 // Cleanup: when a case finishes, the events it produced (with deliveries deleted
 // by cascade) and its channels are removed, leaving no backlog for real channels.
 //
-// Assertion policy: stepRealtime/stepDigest return nothing and log internally, so
-// what is asserted here is **observable external behavior** (what the fake
+// Assertion policy: stepRealtime/stepDigest only return how many tokens they used
+// and log internally, so what is asserted here is **observable external behavior** (what the fake
 // receiver got, what state the delivery rows landed in), not function return
 // values — this is closer to the real call path than stubbing return values.
 
@@ -429,7 +429,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 		"mode":   db.NotifyModeDigest,
 		"config": map[string]any{"webhook": hook.URL},
 	})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		f.record(t, fmt.Sprintf("digest vuln %d", i+1), "high")
 	}
 	ctx := context.Background()
@@ -594,7 +594,7 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	}
 	ch := f.channel(t, chID)
 	// Keep delivering until the retry budget is exhausted.
-	for i := 0; i < db.MaxNotifyAttempts; i++ {
+	for range db.MaxNotifyAttempts {
 		f.n.stepRealtime(ctx, ch, 50, "")
 		if _, err := f.pg.Exec(`UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE channel_id=$1`, chID); err != nil {
 			t.Fatal(err)
@@ -870,7 +870,7 @@ func TestNotifyNoDeepLinkWithoutBaseURL(t *testing.T) {
 func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	f := newNotifyFixture(t)
 	hook := newFakeWebhook(t)
-	// Use WeCom: its 4096-byte markdown limit is the tightest of the six channels.
+	// Use WeCom: its 4096-byte markdown limit is among the tightest of the channels.
 	chID := f.createChannel(t, map[string]any{
 		"name":   "segmented digest",
 		"kind":   notify.KindWeCom,
@@ -881,7 +881,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	// Make the titles long, so 60 entries far exceed 4096 bytes and segmentation
 	// is guaranteed.
 	longName := strings.Repeat("very long vulnerability name", 6)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		f.record(t, longName+strconv.Itoa(i+1), "high")
 	}
 	ctx := context.Background()
@@ -1062,6 +1062,91 @@ func TestNotifyTakeTokensKeepsUnusedTokens(t *testing.T) {
 	}
 }
 
+// TestNotifyIdleTicksKeepBurstForNextFinding pins down that a round returns the
+// tokens it did not use.
+//
+// A previous version took up to notifyMaxSendsPerChannelPerTick tokens every
+// tick before claiming and never gave back what it did not use, so empty
+// 3-second ticks kept a quiet channel's bucket empty: with rate_per_min=3 the
+// first finding after a quiet period waited up to 20 seconds (19 s observed
+// against a real webhook channel). Now the first finding after idle ticks goes out
+// on the next tick, a backlog bursts up to the bucket size, and the per-minute
+// limit still holds after that.
+//
+// It drives stepChannel on this case's own channel only (never the global step,
+// see the note at the top of this file), with a simulated clock.
+func TestNotifyIdleTicksKeepBurstForNextFinding(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	const rate = 3
+	chID := f.createChannel(t, map[string]any{
+		"name":         "idle burst",
+		"kind":         notify.KindDingTalk,
+		"rate_per_min": rate,
+		"config":       map[string]any{"webhook": hook.URL},
+	})
+	ctx := context.Background()
+	ch := f.channel(t, chID)
+	if ch.RatePerMin != rate {
+		t.Fatalf("channel rate_per_min = %d, want %d", ch.RatePerMin, rate)
+	}
+	t0 := time.Now()
+	tick := func(i int) {
+		t.Helper()
+		if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+			t.Fatalf("fan-out failed: %v", err)
+		}
+		f.n.stepChannel(ctx, ch, "", t0.Add(time.Duration(i)*notifyTick))
+	}
+
+	// Ten idle ticks (30 s of a quiet channel): nothing to send.
+	for i := 0; i < 10; i++ {
+		tick(i)
+	}
+	if hook.count() != 0 {
+		t.Fatalf("idle ticks sent %d messages", hook.count())
+	}
+
+	// One finding: it must go out on the very next tick.
+	f.record(t, "idle burst first", "high")
+	tick(10)
+	if hook.count() != 1 {
+		t.Fatalf("the first finding after idle ticks was not sent on the next tick (sent %d) — idle ticks drained the bucket", hook.count())
+	}
+
+	// Sustained load: record more than the bucket holds.
+	for i := 0; i < 6; i++ {
+		f.record(t, fmt.Sprintf("idle burst backlog %d", i), "high")
+	}
+	tick(11)
+	if got := hook.count(); got != rate {
+		t.Fatalf("the backlog should burst up to the bucket size: %d sent in total, want %d", got, rate)
+	}
+	// The bucket was full at tick 10, so from then on the running total may never
+	// exceed the bucket size plus what has refilled since (rate per 60 s).
+	for i := 12; i <= 31; i++ {
+		tick(i)
+		elapsed := time.Duration(i-10) * notifyTick
+		limit := rate + int(elapsed.Seconds()*rate/60+1e-9)
+		if got := hook.count(); got > limit {
+			t.Fatalf("rate limit exceeded at +%v: %d sent, at most %d allowed", elapsed, got, limit)
+		}
+	}
+	if got := hook.count(); got != 2*rate {
+		t.Fatalf("after a full minute of refill %d messages should have gone out, got %d", 2*rate, got)
+	}
+	// Nothing was lost or sent twice: every delivery is either sent or still
+	// pending, and the number sent matches what the receiver got.
+	var sent, total int
+	if err := f.pg.QueryRow(`SELECT count(*) FILTER (WHERE state=$2), count(*) FROM notification_deliveries WHERE channel_id=$1`,
+		chID, db.NotifyStateSent).Scan(&sent, &total); err != nil {
+		t.Fatal(err)
+	}
+	if total != 7 || sent != hook.count() {
+		t.Fatalf("deliveries: %d sent / %d total, receiver got %d (want 7 total, sent == received)", sent, total, hook.count())
+	}
+}
+
 // TestDigestTickPlanDecouplesBatchSizeFromSendBudget pins down the two dimensions
 // of digest mode.
 //
@@ -1138,5 +1223,99 @@ func TestNotifyLimitValue(t *testing.T) {
 		if got := notifyLimitValue(tc.v, tc.ok, def, max); got != tc.want {
 			t.Errorf("notifyLimitValue(%q, %v) = %d, want %d", tc.v, tc.ok, got, tc.want)
 		}
+	}
+}
+
+// TestNotifyRenderFailureKeepsToken pins down that a realtime delivery which
+// fails to render, and so never makes an HTTP request, does not use a
+// rate-limit token. Only deliveries that reach the channel count as used; the
+// rest of the allowance goes back into the bucket.
+func TestNotifyRenderFailureKeepsToken(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	const rate = 3
+	chID := f.createChannel(t, map[string]any{
+		"name":         "render failure token",
+		"kind":         notify.KindDingTalk,
+		"rate_per_min": rate,
+		"config":       map[string]any{"webhook": hook.URL},
+	})
+	ctx := context.Background()
+	ch := f.channel(t, chID)
+	t0 := time.Now()
+	tick := func(i int) {
+		t.Helper()
+		if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+			t.Fatalf("fan-out failed: %v", err)
+		}
+		f.n.stepChannel(ctx, ch, "", t0.Add(time.Duration(i)*notifyTick))
+	}
+
+	// Three findings; the snapshots of two of them cannot be parsed.
+	f.record(t, "render failure good", "high")
+	bad1 := f.record(t, "render failure bad 1", "high")
+	bad2 := f.record(t, "render failure bad 2", "high")
+	if _, err := f.pg.Exec(`UPDATE notification_events SET snapshot='"broken"'::jsonb WHERE finding_id = ANY($1) AND NOT fanned_out`,
+		[]int64{bad1, bad2}); err != nil {
+		t.Fatal(err)
+	}
+	tick(0)
+	if hook.count() != 1 {
+		t.Fatalf("tick 0 sent %d messages, want 1", hook.count())
+	}
+	var failed int
+	if err := f.pg.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state=$2`,
+		chID, db.NotifyStateFailed).Scan(&failed); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 2 {
+		t.Fatalf("%d deliveries failed, want 2 (the broken snapshots)", failed)
+	}
+
+	// Two tokens were not used by a request, so the next finding goes out on
+	// the next tick instead of waiting for a refill.
+	f.record(t, "render failure next", "high")
+	tick(1)
+	if hook.count() != 2 {
+		t.Fatalf("the next finding was not sent on the next tick (sent %d in total) — failed renders used tokens", hook.count())
+	}
+}
+
+// TestNotifyDigestIdleTicksKeepToken verifies that ticks where a digest batch
+// is not yet due return their unused token so the batch sends immediately once
+// it becomes due instead of waiting for a 60/rate refill.
+func TestNotifyDigestIdleTicksKeepToken(t *testing.T) {
+	f := newNotifyFixture(t)
+	hook := newFakeWebhook(t)
+	chID := f.createChannel(t, map[string]any{
+		"name":         "digest idle token",
+		"kind":         notify.KindDingTalk,
+		"mode":         db.NotifyModeDigest,
+		"rate_per_min": 1,
+		"config":       map[string]any{"webhook": hook.URL},
+	})
+	ctx := context.Background()
+	ch := f.channel(t, chID)
+	t0 := time.Now()
+	tick := func(i int) {
+		t.Helper()
+		if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+			t.Fatalf("fan-out failed: %v", err)
+		}
+		f.n.stepChannel(ctx, ch, "", t0.Add(time.Duration(i)*notifyTick))
+	}
+
+	f.record(t, "digest idle finding", "high")
+	for i := range 5 {
+		tick(i)
+	}
+	if hook.count() != 0 {
+		t.Fatalf("batch sent before it was due (%d messages)", hook.count())
+	}
+
+	f.agePendingBatch(t, chID)
+	tick(5)
+	if hook.count() != 1 {
+		t.Fatalf("due digest did not send immediately after non-due ticks (sent %d) — non-due ticks drained the token", hook.count())
 	}
 }

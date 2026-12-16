@@ -22,21 +22,17 @@ func newFakeClock() *fakeClock { return &fakeClock{t: time.Date(2026, 1, 1, 0, 0
 // oldPassword is 8 characters: valid under the old minimum, too short for a new password now.
 const oldPassword = "abcd1234"
 
-// loginServer returns a Server whose login reads a stored hash of oldPassword
-// from a stub instead of PostgreSQL.
+// loginServer returns a Server whose login reads the ARTEX user, with a
+// stored hash of oldPassword, from memory instead of PostgreSQL.
 func loginServer(t *testing.T, clk *fakeClock) (*Server, func(remote, password string, hdr map[string]string) *httptest.ResponseRecorder) {
 	t.Helper()
 	hash, err := bcrypt.GenerateFromPassword([]byte(oldPassword), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	getSetting := func(key string) (string, bool, error) {
-		if key != authPassKey {
-			return "", false, nil
-		}
-		return string(hash), true, nil
-	}
-	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), loginLimit: newLoginLimiter(clk.now), pwdLimit: newLoginLimiter(clk.now)}
+	store := newMemSessions()
+	store.users["artex"].PasswordHash = string(hash)
+	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), loginLimit: newLoginLimiter(clk.now), pwdLimit: newLoginLimiter(clk.now), sessions: store}
 	post := func(remote, password string, hdr map[string]string) *httptest.ResponseRecorder {
 		body := fmt.Sprintf(`{"username":"ARTEX","password":%q}`, password)
 		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(body))
@@ -45,7 +41,7 @@ func loginServer(t *testing.T, clk *fakeClock) (*Server, func(remote, password s
 			r.Header.Set(k, v)
 		}
 		w := httptest.NewRecorder()
-		s.login(w, r, getSetting)
+		s.login(w, r)
 		return w
 	}
 	return s, post
@@ -53,7 +49,7 @@ func loginServer(t *testing.T, clk *fakeClock) (*Server, func(remote, password s
 
 func failN(t *testing.T, post func(string, string, map[string]string) *httptest.ResponseRecorder, remote string, n int) {
 	t.Helper()
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if w := post(remote, "wrong-password", nil); w.Code != 401 {
 			t.Fatalf("attempt %d from %s: status=%d want 401; body=%s", i+1, remote, w.Code, w.Body.String())
 		}
@@ -213,7 +209,7 @@ func TestLoginRateLimitBehindTrustedProxy(t *testing.T) {
 	const proxy = "127.0.0.1:50000"
 	via := func(xff string) map[string]string { return map[string]string{"X-Forwarded-For": xff} }
 
-	for i := 0; i < loginMaxAttempts; i++ {
+	for i := range loginMaxAttempts {
 		if w := post(proxy, "wrong-password", via("198.51.100.20")); w.Code != 401 {
 			t.Fatalf("attempt %d: status=%d want 401", i+1, w.Code)
 		}

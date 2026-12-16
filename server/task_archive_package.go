@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,11 @@ const (
 	maxArchiveFiles = 1_000_000
 	maxArchiveBytes = int64(1 << 47) // 128 TiB safety ceiling for corrupt headers.
 )
+
+// taskArchiveBeforeOpenHook is an optional test hook invoked with the payload-relative
+// name of each regular file immediately before writeTaskArchivePackage opens it,
+// allowing deterministic TOCTOU regression tests (always nil in production).
+var taskArchiveBeforeOpenHook func(name string)
 
 type archiveFileMove struct {
 	Source   string `json:"source"`
@@ -45,6 +51,7 @@ type archiveRestoreJournal struct {
 }
 
 type taskArchiveFileStage struct {
+	dataDir string
 	root    string
 	payload string
 	journal archiveStageJournal
@@ -92,11 +99,14 @@ func taskArchivePath(dataDir string, archiveID int64, taskID string) string {
 
 func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explorationID int64) (*taskArchiveFileStage, error) {
 	root := filepath.Join(taskArchiveRoot(dataDir), ".staging", strconv.FormatInt(archiveID, 10))
-	stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload")}
+	stage := &taskArchiveFileStage{dataDir: dataDir, root: root, payload: filepath.Join(root, "payload")}
 	journalPath := filepath.Join(root, "journal.json")
 	if raw, err := os.ReadFile(journalPath); err == nil {
 		if err := json.Unmarshal(raw, &stage.journal); err != nil {
 			return nil, fmt.Errorf("read task archive staging journal: %w", err)
+		}
+		if err := validateArchiveStageJournal(dataDir, archiveID, taskID, explorationID, stage.journal); err != nil {
+			return nil, fmt.Errorf("invalid task archive staging journal: %w", err)
 		}
 		// The journal is written before the first rename, so its presence does not mean
 		// the payload is complete: a previous round may have failed mid-loop with a
@@ -160,29 +170,65 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	return stage, nil
 }
 
+// archiveRelUnder returns path as a clean name relative to root, refusing
+// names that are not strictly beneath root. Both the staging source and the
+// payload destination live under the data directory, so a single os.Root can
+// anchor every rename.
+func archiveRelUnder(root, path string) (string, error) {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(path))
+	if err != nil {
+		return "", err
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %s escapes %s", path, root)
+	}
+	return rel, nil
+}
+
 // applyMoves performs the renames recorded in the journal. Entries already sitting
 // in the payload are skipped, so an interrupted staging round can be resumed in
-// place without moving anything twice.
+// place without moving anything twice. The renames run through
+// os.OpenRoot(dataDir) so a path component swapped for an escaping symlink after
+// validation cannot move data outside the data directory.
 func (s *taskArchiveFileStage) applyMoves() error {
+	dataDir := s.resolvedDataDir()
+	if err := validateArchiveStageJournal(dataDir, 0, "", 0, s.journal); err != nil {
+		return fmt.Errorf("invalid task archive staging journal: %w", err)
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for _, move := range s.journal.Moves {
 		destination := filepath.Join(s.payload, move.Relative)
-		if _, err := os.Lstat(destination); err == nil {
-			continue
-		} else if !os.IsNotExist(err) {
+		destinationRel, err := archiveRelUnder(dataDir, destination)
+		if err != nil {
 			return err
 		}
-		if _, err := os.Lstat(move.Source); err != nil {
-			if os.IsNotExist(err) {
+		if _, err := root.Lstat(destinationRel); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		sourceRel, err := archiveRelUnder(dataDir, move.Source)
+		if err != nil {
+			return err
+		}
+		if _, err := root.Lstat(sourceRel); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
 				// Neither side exists: the path was removed outside the archive flow
 				// after the journal was written. Nothing can be staged for it.
 				continue
 			}
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(destination), archiveDirMode); err != nil {
-			return err
+		if parent := filepath.Dir(destinationRel); parent != "." {
+			if err := root.MkdirAll(parent, archiveDirMode); err != nil {
+				return err
+			}
 		}
-		if err := os.Rename(move.Source, destination); err != nil {
+		if err := root.Rename(sourceRel, destinationRel); err != nil {
 			return fmt.Errorf("stage task archive path %s: %w", move.Source, err)
 		}
 	}
@@ -202,29 +248,51 @@ func (s *taskArchiveFileStage) rollback() error {
 }
 
 // Keep the journal until the caller has also cleaned temporary packages.
+// Like applyMoves, every rename runs through os.OpenRoot(dataDir) so a swapped
+// path component cannot restore data outside the data directory.
 func (s *taskArchiveFileStage) rollbackFiles() error {
+	dataDir := s.resolvedDataDir()
+	if err := validateArchiveStageJournal(dataDir, 0, "", 0, s.journal); err != nil {
+		return fmt.Errorf("invalid task archive staging journal: %w", err)
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	var errs []error
-	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
-		move := s.journal.Moves[i]
+	for _, move := range slices.Backward(s.journal.Moves) {
 		staged := filepath.Join(s.payload, move.Relative)
-		if _, err := os.Lstat(staged); os.IsNotExist(err) {
+		stagedRel, err := archiveRelUnder(dataDir, staged)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if _, err := root.Lstat(stagedRel); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if _, err := os.Lstat(move.Source); err == nil {
+		sourceRel, err := archiveRelUnder(dataDir, move.Source)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if _, err := root.Lstat(sourceRel); err == nil {
 			errs = append(errs, fmt.Errorf("archive rollback destination exists: %s", move.Source))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(move.Source), 0o755); err != nil {
-			errs = append(errs, err)
-			continue
+		if parent := filepath.Dir(sourceRel); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 		}
-		if err := os.Rename(staged, move.Source); err != nil {
+		if err := root.Rename(stagedRel, sourceRel); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -320,8 +388,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 		return nil
 	}
 	var errs []error
-	for i := len(s.moves) - 1; i >= 0; i-- {
-		move := s.moves[i]
+	for _, move := range slices.Backward(s.moves) {
 		if _, err := os.Lstat(move.Destination); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
@@ -391,6 +458,10 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		if err := validateArchiveRestoreJournal(dataDir, root, journal); err != nil {
+			errs = append(errs, fmt.Errorf("invalid task archive restore journal in %s: %w", entry.Name(), err))
+			continue
+		}
 		restored, err := pg.IsTaskArchiveRestored(journal.ArchiveID)
 		if errors.Is(err, pgdb.ErrTaskArchiveNotFound) && journal.TaskID > 0 {
 			task, taskErr := pg.GetTask(journal.TaskID)
@@ -458,9 +529,18 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		dirArchiveID, idErr := strconv.ParseInt(entry.Name(), 10, 64)
+		if idErr != nil || dirArchiveID <= 0 {
+			errs = append(errs, fmt.Errorf("invalid archive staging directory name %q", entry.Name()))
+			continue
+		}
 		var journal archiveStageJournal
 		if err := json.Unmarshal(raw, &journal); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if err := validateArchiveStageJournal(dataDir, dirArchiveID, "", 0, journal); err != nil {
+			errs = append(errs, fmt.Errorf("invalid task archive staging journal in %s: %w", entry.Name(), err))
 			continue
 		}
 		archive, getErr := pg.GetTaskArchive(journal.ArchiveID)
@@ -468,13 +548,19 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, getErr)
 			continue
 		}
+		if archive != nil {
+			if expectedTID := strconv.FormatInt(archive.TaskID, 10); expectedTID != journal.TaskID {
+				errs = append(errs, fmt.Errorf("staging journal task_id %q does not match archive task_id %q", journal.TaskID, expectedTID))
+				continue
+			}
+		}
 		if archive != nil && archive.ArchivePath != "" && archive.SHA256 != "" {
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		}
-		stage := &taskArchiveFileStage{root: root, payload: filepath.Join(root, "payload"), journal: journal}
+		stage := &taskArchiveFileStage{dataDir: dataDir, root: root, payload: filepath.Join(root, "payload"), journal: journal}
 		if err := stage.rollbackFiles(); err != nil {
 			errs = append(errs, err)
 			continue
@@ -619,15 +705,24 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err != nil {
 		return 0, 0, "", err
 	}
+	// Code running as the executor uid can keep a working directory inside the moved run
+	// directory and swap a directory for a symlink after it was listed. Walk and open
+	// through a root anchored at the payload so no lookup can leave it, and check that
+	// each opened file is the one the walk saw.
+	root, err := os.OpenRoot(payloadDir)
+	if err != nil {
+		return 0, 0, "", err
+	}
+	defer root.Close()
 	tarWriter := tar.NewWriter(encoder)
-	walkErr := filepath.WalkDir(payloadDir, func(current string, entry fs.DirEntry, walkErr error) error {
+	walkErr := walkTaskArchiveRoot(root, ".", func(relative string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		relative, err := filepath.Rel(payloadDir, current)
-		if err != nil || relative == "." {
-			return err
+		if relative == "." {
+			return nil
 		}
+		current := filepath.Join(payloadDir, filepath.FromSlash(relative))
 		info, err := entry.Info()
 		if err != nil {
 			return err
@@ -649,7 +744,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
+		header.Name = relative
 		if err := tarWriter.WriteHeader(header); err != nil {
 			return err
 		}
@@ -657,8 +752,19 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 			return nil
 		}
 		originalSize += info.Size()
-		input, err := os.Open(current)
+		if taskArchiveBeforeOpenHook != nil {
+			taskArchiveBeforeOpenHook(relative)
+		}
+		input, err := root.Open(filepath.FromSlash(relative))
 		if err != nil {
+			return err
+		}
+		opened, err := input.Stat()
+		if err == nil && (!opened.Mode().IsRegular() || !os.SameFile(info, opened)) {
+			err = fmt.Errorf("task archive entry %s changed while it was packed", relative)
+		}
+		if err != nil {
+			_ = input.Close()
 			return err
 		}
 		_, copyErr := io.Copy(tarWriter, input)
@@ -697,6 +803,39 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	}
 	committed = true
 	return originalSize, compressedSize, checksum, nil
+}
+
+// walkTaskArchiveRoot walks dir inside root like fs.WalkDir, in lexical order, with
+// slash-separated names. It does not go through root.FS(), which refuses names that
+// are not valid UTF-8, so a run tree holding such a file can still be archived as
+// before. Entries come from ReadDir on a handle opened in root, so their FileInfo is
+// read relative to that handle, never through a path that could leave the root.
+func walkTaskArchiveRoot(root *os.Root, dir string, fn fs.WalkDirFunc) error {
+	handle, err := root.Open(filepath.FromSlash(dir))
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	entries, err := handle.ReadDir(-1)
+	_ = handle.Close()
+	if err != nil {
+		return fn(dir, nil, err)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, entry := range entries {
+		name := entry.Name()
+		if dir != "." {
+			name = dir + "/" + name
+		}
+		if err := fn(name, entry, nil); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if err := walkTaskArchiveRoot(root, name, fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func extractTaskArchivePackage(path, expectedSHA, destination string) error {
@@ -772,4 +911,147 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 		}
 	}
 	return nil
+}
+
+func hasTraversalSegment(raw string) bool {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return true
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidArchiveTaskID(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	n, err := strconv.ParseInt(taskID, 10, 64)
+	return err == nil && n > 0 && strconv.FormatInt(n, 10) == taskID
+}
+
+// validateArchiveStageJournal validates a staging journal before any move or
+// rollback runs (GHSA-fqvh): ArchiveID and TaskID must match, every Relative
+// must be a clean relative path under files/ (no absolutes, no ".."), and every
+// Source must match one of the exact server-derived paths under dataDir.
+func validateArchiveStageJournal(dataDir string, expectedArchiveID int64, expectedTaskID string, expectedExplorationID int64, j archiveStageJournal) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return errors.New("missing data directory")
+	}
+	if j.ArchiveID <= 0 {
+		return fmt.Errorf("invalid archive_id %d", j.ArchiveID)
+	}
+	if expectedArchiveID > 0 && j.ArchiveID != expectedArchiveID {
+		return fmt.Errorf("archive_id mismatch: got %d, want %d", j.ArchiveID, expectedArchiveID)
+	}
+	if !isValidArchiveTaskID(j.TaskID) {
+		return fmt.Errorf("invalid task_id %q", j.TaskID)
+	}
+	if expectedTaskID != "" && j.TaskID != expectedTaskID {
+		return fmt.Errorf("task_id mismatch: got %q, want %q", j.TaskID, expectedTaskID)
+	}
+
+	cleanDataDir := filepath.Clean(dataDir)
+	allowedTaskSrc := filepath.Join(cleanDataDir, "tasks", j.TaskID)
+	allowedTaskRel := filepath.Join("files", "tasks", j.TaskID)
+	allowedSpillSrc := filepath.Clean(agent.TaskSpillDir(cleanDataDir, j.TaskID))
+	allowedSpillRel := filepath.Join("files", "spill", "tasks", j.TaskID)
+	transcriptsDir := filepath.Join(cleanDataDir, "transcripts")
+	transcriptsRelDir := filepath.Join("files", "transcripts")
+
+	for _, move := range j.Moves {
+		if move.Relative == "" || filepath.IsAbs(move.Relative) || strings.HasPrefix(move.Relative, "/") || strings.HasPrefix(move.Relative, "\\") || hasTraversalSegment(move.Relative) {
+			return fmt.Errorf("invalid journal relative path %q", move.Relative)
+		}
+		cleanRel := filepath.Clean(move.Relative)
+		if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || !strings.HasPrefix(filepath.ToSlash(cleanRel), "files/") {
+			return fmt.Errorf("journal relative path %q escapes payload/files", move.Relative)
+		}
+		if move.Source == "" || hasTraversalSegment(move.Source) {
+			return fmt.Errorf("invalid journal source path %q", move.Source)
+		}
+		cleanSrc := filepath.Clean(move.Source)
+		switch {
+		case cleanSrc == allowedTaskSrc && cleanRel == allowedTaskRel:
+			continue
+		case cleanSrc == allowedSpillSrc && cleanRel == allowedSpillRel:
+			continue
+		case filepath.Dir(cleanSrc) == transcriptsDir && filepath.Dir(cleanRel) == transcriptsRelDir:
+			name := filepath.Base(cleanSrc)
+			if name != filepath.Base(cleanRel) || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || !strings.HasPrefix(name, "exp") {
+				return fmt.Errorf("invalid journal transcript name %q", name)
+			}
+			if expectedExplorationID > 0 && !strings.HasPrefix(name, fmt.Sprintf("exp%d-", expectedExplorationID)) {
+				return fmt.Errorf("journal transcript %q does not belong to exploration %d", name, expectedExplorationID)
+			}
+			continue
+		default:
+			return fmt.Errorf("journal move source %q (relative %q) is not a server-derived task archive path", move.Source, move.Relative)
+		}
+	}
+	return nil
+}
+
+// validateArchiveRestoreJournal enforces the same server-derived path bounds on
+// restore-journal.json before recoverTaskArchiveRestoreStages rolls back moves.
+func validateArchiveRestoreJournal(dataDir, extractedRoot string, j archiveRestoreJournal) error {
+	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(extractedRoot) == "" {
+		return errors.New("missing restore directory")
+	}
+	if j.ArchiveID <= 0 || j.TaskID <= 0 {
+		return fmt.Errorf("invalid restore journal ids archive=%d task=%d", j.ArchiveID, j.TaskID)
+	}
+	taskID := strconv.FormatInt(j.TaskID, 10)
+	cleanDataDir := filepath.Clean(dataDir)
+	cleanExtracted := filepath.Clean(extractedRoot)
+	allowedTaskSrc := filepath.Join(cleanExtracted, "files", "tasks", taskID)
+	allowedTaskDst := filepath.Join(cleanDataDir, "tasks", taskID)
+	allowedSpillSrc := filepath.Join(cleanExtracted, "files", "spill", "tasks", taskID)
+	allowedSpillDst := filepath.Clean(agent.TaskSpillDir(cleanDataDir, taskID))
+	transcriptsSrcDir := filepath.Join(cleanExtracted, "files", "transcripts")
+	transcriptsDstDir := filepath.Join(cleanDataDir, "transcripts")
+
+	for _, move := range j.Moves {
+		if move.Source == "" || move.Destination == "" || hasTraversalSegment(move.Source) || hasTraversalSegment(move.Destination) {
+			return fmt.Errorf("invalid restore journal move %+v", move)
+		}
+		cleanSrc := filepath.Clean(move.Source)
+		cleanDst := filepath.Clean(move.Destination)
+		switch {
+		case cleanSrc == allowedTaskSrc && cleanDst == allowedTaskDst:
+			continue
+		case cleanSrc == allowedSpillSrc && cleanDst == allowedSpillDst:
+			continue
+		case filepath.Dir(cleanSrc) == transcriptsSrcDir && filepath.Dir(cleanDst) == transcriptsDstDir:
+			name := filepath.Base(cleanSrc)
+			if name != filepath.Base(cleanDst) || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || !strings.HasPrefix(name, "exp") {
+				return fmt.Errorf("invalid restore transcript name %q", name)
+			}
+			continue
+		default:
+			return fmt.Errorf("restore journal move %q -> %q is not a server-derived path", move.Source, move.Destination)
+		}
+	}
+	return nil
+}
+
+func (s *taskArchiveFileStage) resolvedDataDir() string {
+	if strings.TrimSpace(s.dataDir) != "" {
+		return s.dataDir
+	}
+	if strings.TrimSpace(s.root) == "" {
+		return ""
+	}
+	// s.root is <dataDir>/archives/tasks/.staging/<archiveID>
+	stagingDir := filepath.Dir(filepath.Clean(s.root))
+	tasksDir := filepath.Dir(stagingDir)
+	archivesDir := filepath.Dir(tasksDir)
+	if filepath.Base(stagingDir) == ".staging" && filepath.Base(tasksDir) == "tasks" && filepath.Base(archivesDir) == "archives" {
+		return filepath.Dir(archivesDir)
+	}
+	return ""
 }

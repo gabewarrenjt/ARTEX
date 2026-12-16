@@ -72,9 +72,7 @@ func (s *Server) startTaskArchiveWorker() {
 		log.Printf("[task-archive] worker disabled because startup recovery is incomplete")
 		return
 	}
-	s.archiveWG.Add(1)
-	go func() {
-		defer s.archiveWG.Done()
+	s.archiveWG.Go(func() {
 		ticker := time.NewTicker(taskArchivePollInterval)
 		defer ticker.Stop()
 		for {
@@ -88,7 +86,7 @@ func (s *Server) startTaskArchiveWorker() {
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 	s.notifyTaskArchiveWorker()
 }
 
@@ -180,6 +178,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	}
 	if task == nil {
 		return pgdb.ErrTaskArchiveNotFound
+	}
+	if err := s.releaseTaskSandbox(s.ctx, taskID); err != nil {
+		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "stage_files", 10)
 	fileStage, err := stageTaskArchiveFiles(s.m.dir, job.ID, taskID, task.ExplorationID)
@@ -349,6 +350,11 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	}
 	if snapshot.TaskID != job.TaskID || !pgdb.IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
 		return pgdb.ErrTaskArchiveFormatMismatch
+	}
+	// Archives made by older versions may still have a worker mounted on the
+	// removed directory. Release it before installing the replacement workspace.
+	if err := s.releaseTaskSandbox(s.ctx, strconv.FormatInt(job.TaskID, 10)); err != nil {
+		return err
 	}
 	evidenceSnapshots, err := pgdb.ArchiveEvidenceSnapshots(&snapshot)
 	if err != nil {

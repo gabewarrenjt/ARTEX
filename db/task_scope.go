@@ -2,8 +2,10 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,17 +22,18 @@ import (
 type TaskScope struct {
 	ID        int64  `json:"id"`
 	TaskID    int64  `json:"task_id"`
-	Kind      string `json:"kind"` // company|root_domain|subdomain|ip|cidr|icp|keyword
+	Kind      string `json:"kind"` // company|root_domain|subdomain|ip|cidr|icp|keyword|app
 	CompanyID *int64 `json:"company_id,omitempty"`
 	// CompanyName is resolved for kind=company so callers can label a scope row
 	// without a second lookup. Empty when the row is not a company reference.
-	CompanyName string `json:"company_name,omitempty"`
-	Domain      string `json:"domain,omitempty"`
-	Net         string `json:"net,omitempty"`
-	Value       string `json:"value,omitempty"`
-	Source      string `json:"source"`
-	Reason      string `json:"reason,omitempty"`
-	Expanded    bool   `json:"expanded,omitempty"`
+	CompanyName        string `json:"company_name,omitempty"`
+	Domain             string `json:"domain,omitempty"`
+	Net                string `json:"net,omitempty"`
+	Value              string `json:"value,omitempty"`
+	Source             string `json:"source"`
+	Reason             string `json:"reason,omitempty"`
+	Expanded           bool   `json:"expanded,omitempty"`
+	ApprovedByOperator bool   `json:"approved_by_operator"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port
@@ -47,16 +50,34 @@ func stripHostPort(v string) string {
 }
 
 // ipToHostCIDR turns a bare IP into its single-host CIDR (/32 or /128). "" if invalid.
+// The address is written in canonical form: an IPv4-mapped IPv6 address as its
+// IPv4 address, IPv6 in lower case and compressed. The cidr cast rejects a v4
+// prefix length on an IPv6 spelling, and one network must have one key.
 func ipToHostCIDR(ip string) string {
-	ip = strings.TrimSpace(ip)
-	p := net.ParseIP(ip)
+	p := net.ParseIP(strings.TrimSpace(ip))
 	if p == nil {
 		return ""
 	}
-	if p.To4() != nil {
-		return ip + "/32"
+	if v4 := p.To4(); v4 != nil {
+		return v4.String() + "/32"
 	}
-	return ip + "/128"
+	return p.String() + "/128"
+}
+
+// hostPrefixKind classifies a full-length prefix (/32 or /128) as kind "ip"
+// and any wider prefix as kind "cidr", so a single host always hits the same
+// task_scope unique key across agent, auto, operator, and asset write-back paths.
+func hostPrefixKind(kind, cidr string) string {
+	if kind != "cidr" && kind != "ip" {
+		return kind
+	}
+	if _, ipnet, err := net.ParseCIDR(cidr); err == nil {
+		if ones, bits := ipnet.Mask.Size(); ones == bits {
+			return "ip"
+		}
+		return "cidr"
+	}
+	return kind
 }
 
 // upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
@@ -65,6 +86,7 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.TaskID <= 0 || ts.Kind == "" {
 		return false, nil
 	}
+	ts.Kind = hostPrefixKind(ts.Kind, ts.Net)
 	var domainVal, netVal, companyVal, valueVal any
 	if ts.Domain != "" {
 		domainVal = ts.Domain
@@ -83,17 +105,34 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 		src = "auto"
 	}
 	query := `
-INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded)
-VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9)
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),$9,$10)
 ON CONFLICT DO NOTHING`
+	if ts.ApprovedByOperator {
+		// Operator-only path may promote an existing unapproved coverage row to
+		// approved_by_operator=true (and clear expanded). Agent/auto paths never
+		// enter this branch and always use ON CONFLICT DO NOTHING with false.
+		query = `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE
+WHERE NOT task_scope.approved_by_operator OR task_scope.source <> 'manual' OR task_scope.expanded`
+	}
 	var (
 		result sql.Result
 		err    error
 	)
-	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
+	if ts.ApprovedByOperator {
+		if s.tx != nil {
+			result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		} else {
+			result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		}
+	} else if s.tx != nil {
+		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded)
+		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason, ts.Expanded, false)
 	}
 	if err != nil {
 		return false, err
@@ -147,15 +186,40 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	return nil
 }
 
-// AddAgentScope parses a (kind,value) pair and records it as task scope.
-// source is "agent" when called from an LLM tool, "manual" from the UI.
-// company: value = company name or id (must already exist). root_domain/subdomain:
-// value = a domain. ip/cidr: value = an IP or CIDR (bare IP → /32,/128).
+// AddOperatorScope records an operator-approved task_scope row from an
+// authenticated operator API/UI path. This is the ONLY scope-addition helper
+// that sets approved_by_operator=true (in addition to TaskCreateOptions.CompanyIDs
+// at task creation). AddAgentScope and AddAutoScope always leave it false.
+// The task_scope row and a company grant's egress snapshot commit together.
+func (s *AssetStore) AddOperatorScope(taskID int64, kind, value, reason string) (TaskScope, error) {
+	if s.tx != nil {
+		return s.addScopeInternal(taskID, kind, value, reason, "manual", true)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return TaskScope{TaskID: taskID, Kind: kind, Source: "manual", Reason: reason, ApprovedByOperator: true}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	ts, err := scoped.addScopeInternal(taskID, kind, value, reason, "manual", true)
+	if err != nil {
+		return ts, err
+	}
+	return ts, tx.Commit()
+}
+
+// AddAgentScope parses a (kind,value) pair and records it as coverage-only task
+// scope (approved_by_operator is ALWAYS false). Call AddOperatorScope from
+// operator API/UI handlers when granting operator-approved scope.
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
+	return s.addScopeInternal(taskID, kind, value, reason, source, false)
+}
+
+func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
 	}
-	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason}
+	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason, ApprovedByOperator: approvedByOperator}
 	if taskID <= 0 {
 		return ts, fmt.Errorf("task_id is required")
 	}
@@ -202,25 +266,41 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		v := value
 		if !strings.Contains(v, "/") {
 			v = ipToHostCIDR(stripHostPort(v))
-			ts.Kind = "ip"
-		} else {
-			ts.Kind = "cidr"
 		}
 		if v == "" {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		if _, _, err := net.ParseCIDR(v); err != nil {
+		_, ipnet, err := net.ParseCIDR(v)
+		if err != nil {
 			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
-		ts.Net = v
+		// Store the network, not the value as typed: the cidr cast rejects
+		// host bits right of the mask (192.168.1.10/24), as company scope
+		// already handles it.
+		ts.Net = ipnet.String()
+		// Classify by prefix length, not by the presence of "/": a single-host
+		// prefix (/32 or /128) is kind "ip", anything wider is "cidr". The agent
+		// path stores a single host as kind "ip" (ipToHostCIDR always adds /32),
+		// so an operator approving that same host (which arrives here as
+		// "147.0.0.1/32" and would otherwise be misclassified as "cidr") must
+		// land on the same kind, or the upsert's ON CONFLICT (which keys on kind)
+		// inserts a duplicate instead of promoting the pending row, and the
+		// scope-approval banner never clears.
+		ts.Kind = hostPrefixKind(ts.Kind, ts.Net)
 	case "icp", "keyword":
 		parsed, err := ParseScopeInput(ScopeInput{Kind: kind, Value: value})
 		if err != nil {
 			return ts, err
 		}
 		ts.Value = parsed.Value
+	case "app":
+		pkg, err := NormalizeAndroidPackage(value)
+		if err != nil {
+			return ts, err
+		}
+		ts.Value = pkg
 	default:
-		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
+		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword/app)", kind)
 	}
 	if source == "agent" {
 		expanded, err := s.isScopeExpansion(taskID, ts)
@@ -231,8 +311,51 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		}
 		ts.Expanded = expanded
 	}
+	if approvedByOperator && ts.Kind == "ip" {
+		// A host row written before single-host prefixes were normalized is
+		// stored as kind "cidr" with a /32 or /128 mask. The upsert conflict
+		// key includes kind, so approving the bare host as "ip" would insert a
+		// twin and leave the old row unapproved: the scope banner would keep
+		// asking for the same host after every refresh (#1268). Drop a legacy
+		// cidr twin when an ip row already exists, and normalize the row that
+		// remains so later lookups see one approved single-host grant.
+		var ex egressExecer = s.db
+		if s.tx != nil {
+			ex = s.tx
+		}
+		if _, err := ex.Exec(`DELETE FROM task_scope c
+			WHERE c.task_id=$1 AND c.net=$2::cidr AND c.kind='cidr'
+			  AND EXISTS (SELECT 1 FROM task_scope i
+			              WHERE i.task_id=$1 AND i.net=$2::cidr AND i.kind='ip')`, taskID, ts.Net); err != nil {
+			return ts, err
+		}
+		res, err := ex.Exec(`UPDATE task_scope
+			SET kind = 'ip', approved_by_operator = TRUE, source = 'manual', expanded = FALSE
+			WHERE task_id=$1 AND net=$2::cidr AND kind IN ('ip','cidr')`, taskID, ts.Net)
+		if err != nil {
+			return ts, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return ts, err
+		} else if n > 0 {
+			ts.Kind = "ip"
+			return ts, nil
+		}
+	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
+	}
+	if approvedByOperator && ts.Kind == "company" && ts.CompanyID != nil {
+		// Freeze the inventory this approval covers. The sandbox proxy reads the
+		// snapshot, so a later agent write to company_scope cannot widen it.
+		// Re-approving the same company refreshes the snapshot.
+		var ex egressExecer = s.db
+		if s.tx != nil {
+			ex = s.tx
+		}
+		if err := snapshotCompanyEgress(ex, taskID, []int64{*ts.CompanyID}); err != nil {
+			return ts, fmt.Errorf("record company egress snapshot: %w", err)
+		}
 	}
 	return ts, nil
 }
@@ -304,28 +427,49 @@ func scopeRowCovers(existing, cand TaskScope) bool {
 		return eBits == cBits && eOnes <= cOnes && eNet.Contains(cIP)
 	case "company":
 		return existing.Kind == "company" && existing.CompanyID != nil && cand.CompanyID != nil && *existing.CompanyID == *cand.CompanyID
-	case "icp", "keyword":
+	case "icp", "keyword", "app":
 		return existing.Kind == cand.Kind && strings.EqualFold(existing.Value, cand.Value)
 	}
 	return false
 }
 
 // DeleteTaskScope removes a single scope row by id, scoped to the given task.
-// Returns whether a row was actually deleted.
+// Returns whether a row was actually deleted. Deleting a company grant also
+// drops its materialized task_scope_egress entries: leaving them would keep the
+// task's egress proxy open after the operator revoked the company.
 func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
-	res, err := s.db.Exec(`DELETE FROM task_scope WHERE id=$1 AND task_id=$2`, scopeID, taskID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	defer func() { _ = tx.Rollback() }()
+	var kind string
+	var companyID sql.NullInt64
+	err = tx.QueryRow(`DELETE FROM task_scope WHERE id=$1 AND task_id=$2 RETURNING kind, company_id`, scopeID, taskID).
+		Scan(&kind, &companyID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if kind == "company" && companyID.Valid {
+		if _, err := tx.Exec(`DELETE FROM task_scope_egress WHERE task_id=$1 AND company_id=$2`, taskID, companyID.Int64); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ListTaskScope returns all scope rows for a task.
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
 SELECT ts.id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false)
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,''), COALESCE(ts.expanded,false),
+       COALESCE(ts.approved_by_operator,false)
 FROM task_scope ts
 LEFT JOIN companies c ON c.id=ts.company_id
 WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
@@ -337,7 +481,7 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 	for rows.Next() {
 		var t TaskScope
 		var cid int64
-		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason, &t.Expanded); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &cid, &t.CompanyName, &t.Domain, &t.Net, &t.Value, &t.Source, &t.Reason, &t.Expanded, &t.ApprovedByOperator); err != nil {
 			return nil, err
 		}
 		t.TaskID = taskID
@@ -377,6 +521,7 @@ type Coverage struct {
 	// Coverage ledger (entries, gaps, unexamined, findings_by_class, completeness),
 	// flattened into the same document; nil when the feature is off.
 	*CoverageLedger
+	Frontier *CoverageFrontierReport `json:"frontier,omitempty"`
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
@@ -800,4 +945,111 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 		out = append(out, a)
 	}
 	return out, total, rows.Err()
+}
+
+// NormalizeAndroidPackage validates and folds an Android application package id
+// used by task_scope kind='app' (for example com.example.lab). Package ids are
+// lower-case dot-separated identifiers; the app scope row is a coverage root for
+// APK surface candidates, never an egress grant.
+func NormalizeAndroidPackage(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" || len(p) > 200 || strings.HasPrefix(p, ".") || strings.HasSuffix(p, ".") || strings.Contains(p, "..") {
+		return "", fmt.Errorf("invalid Android package id: %q", raw)
+	}
+	parts := strings.Split(p, ".")
+	if len(parts) < 2 {
+		return "", fmt.Errorf("invalid Android package id %q: expected at least two dot-separated segments", raw)
+	}
+	for _, part := range parts {
+		if part == "" {
+			return "", fmt.Errorf("invalid Android package id: %q", raw)
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			alpha := (c >= 'a' && c <= 'z') || c == '_'
+			digit := c >= '0' && c <= '9'
+			if i == 0 && !alpha {
+				return "", fmt.Errorf("invalid Android package id %q: each segment must start with a letter or underscore", raw)
+			}
+			if !alpha && !digit {
+				return "", fmt.Errorf("invalid Android package id: %q", raw)
+			}
+		}
+	}
+	return p, nil
+}
+
+// AppInDeclaredScope reports whether the task has a declared (non-auto) app
+// scope row for the Android package. Auto rows never declare an app root.
+func (s *AssetStore) AppInDeclaredScope(taskID int64, pkg string) (bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return false, nil
+	}
+	p, err := NormalizeAndroidPackage(pkg)
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = s.db.QueryRow(`SELECT EXISTS (
+  SELECT 1 FROM task_scope
+  WHERE task_id=$1 AND kind='app' AND source <> 'auto' AND value=$2
+)`, taskID, p).Scan(&ok)
+	return ok, err
+}
+
+// HostInDeclaredScope reports whether host (a hostname or an IP literal) is
+// covered by a declared (non-auto) domain or IP root of the task. Company, ICP,
+// keyword and app rows do not cover hosts by themselves; auto rows never declare
+// a root.
+func (s *AssetStore) HostInDeclaredScope(taskID int64, host string) (bool, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return false, nil
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false, nil
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		rows, err := s.db.Query(`SELECT COALESCE(net::text,'') FROM task_scope
+WHERE task_id=$1 AND source <> 'auto' AND kind IN ('ip','cidr')`, taskID)
+		if err != nil {
+			return false, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				return false, err
+			}
+			pfx, err := netip.ParsePrefix(raw)
+			if err == nil && pfx.Contains(addr) {
+				return true, nil
+			}
+		}
+		return false, rows.Err()
+	}
+	if strings.ContainsAny(h, " \t\r\n/:@") {
+		return false, nil
+	}
+	rows, err := s.db.Query(`SELECT kind, COALESCE(domain,'') FROM task_scope
+WHERE task_id=$1 AND source <> 'auto' AND kind IN ('root_domain','subdomain')`, taskID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, raw string
+		if err := rows.Scan(&kind, &raw); err != nil {
+			return false, err
+		}
+		d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if d == "" {
+			continue
+		}
+		if h == d || (kind == "root_domain" && strings.HasSuffix(h, "."+d)) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

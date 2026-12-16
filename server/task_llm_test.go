@@ -202,28 +202,26 @@ func TestTaskLLMStateSnapshotIsConcurrentAndDetached(t *testing.T) {
 	t.Parallel()
 	task := &Task{ID: "7"}
 	var wg sync.WaitGroup
-	for writer := 0; writer < 2; writer++ {
+	for writer := range 2 {
 		wg.Add(1)
 		go func(offset int) {
 			defer wg.Done()
-			for i := 0; i < 500; i++ {
+			for i := range 500 {
 				id := int64(offset*1000 + i + 1)
 				task.setLLMState(&id, &id, []int64{id, id + 1}, int64(i), "ready", "")
 			}
 		}(writer)
 	}
-	for reader := 0; reader < 4; reader++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 500; i++ {
+	for range 4 {
+		wg.Go(func() {
+			for range 500 {
 				state := task.llmStateSnapshot()
 				if len(state.ProfileIDs) > 0 {
 					state.ProfileIDs[0] = -1
 				}
 				_ = taskDTO(task, "running")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	state := task.llmStateSnapshot()
@@ -725,4 +723,55 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
 	}
+}
+
+func TestTaskLLMStreamHandlesProviderTimeoutsSafely(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	t.Run("pre-commit timeout retries on same provider", func(t *testing.T) {
+		resetLLMFailStreaksForTest()
+		p := &flakyThenOKProvider{
+			failCount: 1,
+			failErr:   fmt.Errorf("stream stalled: %w", agent.ErrLLMStreamIdleTimeout),
+			okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "recovered"}},
+		}
+		hooks := taskLLMStreamHooks{
+			current: func(context.Context) (taskLLMSelection, error) {
+				return taskLLMSelection{profileID: 11, provider: p}, nil
+			},
+			exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+				return db.TaskLLMTransition{}, nil
+			},
+		}
+		events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+		if err != nil {
+			t.Fatalf("pre-commit timeout should retry to success, got %v", err)
+		}
+		if p.calls != 2 || len(events) == 0 || events[len(events)-1].Text != "recovered" {
+			t.Fatalf("calls=%d events=%+v, want 2 calls ending with recovered", p.calls, events)
+		}
+	})
+
+	t.Run("post-commit idle timeout surfaces without replay", func(t *testing.T) {
+		resetLLMFailStreaksForTest()
+		p := &scriptedLLMProvider{
+			events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}},
+			err:    fmt.Errorf("stream stalled: %w", agent.ErrLLMStreamIdleTimeout),
+		}
+		hooks := taskLLMStreamHooks{
+			current: func(context.Context) (taskLLMSelection, error) {
+				return taskLLMSelection{profileID: 11, provider: p}, nil
+			},
+			exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+				return db.TaskLLMTransition{}, nil
+			},
+		}
+		events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+		if !errors.Is(err, agent.ErrLLMStreamIdleTimeout) {
+			t.Fatalf("err = %v, want ErrLLMStreamIdleTimeout", err)
+		}
+		if p.calls != 1 || len(events) != 1 || events[0].Text != "partial" {
+			t.Fatalf("post-commit timeout replayed or dropped partial output: calls=%d events=%+v", p.calls, events)
+		}
+	})
 }

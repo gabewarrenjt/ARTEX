@@ -1,7 +1,7 @@
 package intercept
 
 import (
-	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -20,12 +20,7 @@ var PersistenceTools = []string{
 
 // IsPersistenceTool reports whether name is one of PersistenceTools.
 func IsPersistenceTool(name string) bool {
-	for _, t := range PersistenceTools {
-		if t == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(PersistenceTools, name)
 }
 
 // MatchPersistence decides a call of a persistence tool from the loaded rules. Any
@@ -40,10 +35,11 @@ func (i *Interceptor) MatchPersistence(toolName string, input []byte) (Decision,
 	if err != nil {
 		return storeUnreadableDecision(), true
 	}
+	ms := matchState{toolName: toolName, input: input}
 	var ask *compiledRule
 	for idx := range rules {
 		r := rules[idx]
-		if !ruleMatches(r, toolName, input) {
+		if !ruleMatchesState(r, &ms) {
 			continue
 		}
 		if r.Action == "deny" {
@@ -56,7 +52,11 @@ func (i *Interceptor) MatchPersistence(toolName string, input []byte) (Decision,
 	if ask == nil {
 		return Decision{}, false
 	}
-	return persistenceDecision(*ask), true
+	// A persistent change outlives the task that asks for it, so its approval
+	// stays with an operator in a Turbo task too.
+	d := persistenceDecision(*ask)
+	d.HumanOnly = true
+	return d, true
 }
 
 func persistenceDecision(r compiledRule) Decision {
@@ -64,9 +64,12 @@ func persistenceDecision(r compiledRule) Decision {
 	if msg == "" {
 		msg = defaultMessage(r.Action, r.Name)
 	}
-	configJSON, _ := json.Marshal(r.InterceptRule)
+	digest := r.configDigest
+	if digest == "" {
+		digest = ruleConfigDigest(r.InterceptRule)
+	}
 	return Decision{
-		RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+		RuleName: r.Name, ConfigDigest: digest,
 		Action:         r.Action,
 		Message:        msg,
 		RuleID:         r.ID,

@@ -2,7 +2,10 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -63,7 +66,7 @@ func TestWrapupMarginTriggersOnceAndStopsDispatch(t *testing.T) {
 		t.Fatalf("at the reserve: %+v, want AtMargin and no dispatch", st)
 	}
 	running, wrapups := l.StartIntent(), 0
-	for i := 0; i < 3; i++ { // several planner wake-ups at the reserve
+	for range 3 { // several planner wake-ups at the reserve
 		if l.BeginWrapup() {
 			wrapups++
 		}
@@ -154,4 +157,250 @@ func TestRestoreSpendCountsTowardCap(t *testing.T) {
 	}
 	var none *BudgetLedger
 	none.RestoreSpend(Spend{Tokens: 1, Turns: 1})
+}
+
+func TestBudgetMeterFinishIsTerminalAndIdempotent(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(145_000, 0), NewBudget(0, 0))
+	l.StartIntent().Finish() // cancelled before any metered call
+	if got := l.State().Estimate.Tokens; got != DefaultWorkerEstimateTokens {
+		t.Errorf("empty run changed worker estimate to %d", got)
+	}
+
+	w := l.StartIntent()
+	w.Record(llm.Usage{InputTokens: 10_000})
+	p := l.StartPlannerRound(false)
+	p.Record(llm.Usage{OutputTokens: 1_000})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(w.Finish)
+		wg.Go(p.Finish)
+	}
+	wg.Wait()
+	if w.Remaining() != (Budget{}) || p.Remaining() != (Budget{}) {
+		t.Errorf("finished meters have allowance: worker=%+v planner=%+v", w.Remaining(), p.Remaining())
+	}
+
+	// Late usage must still count toward the task, without reopening either
+	// meter or adding another completed run to the estimates.
+	w.Record(llm.Usage{InputTokens: 2_000})
+	p.Record(llm.Usage{OutputTokens: 3_000})
+	w.Finish()
+	p.Finish()
+	finishWorker(l, 90_000)
+	st := l.State()
+	if st.Spent != (Spend{106_000, 5}) || st.Estimate != (Spend{50_000, 1}) || st.PlannerEstimate != (Spend{1_000, 1}) {
+		t.Errorf("unexpected totals or averages after duplicate Finish: %+v", st)
+	}
+	if st.Dispatch || st.Plan || !w.Exhausted() || !p.Exhausted() {
+		t.Fatalf("finished meters or duplicate samples allowed new work: %+v", st)
+	}
+}
+
+func TestBudgetEarlyWrapupConsumesReserveOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		task Budget
+		want Budget
+	}{
+		{"both", NewBudget(100_000, 30), Budget{8_000, 1}},
+		{"tokens", NewBudget(100_000, 0), Budget{8_000, Unlimited}},
+		{"turns", NewBudget(0, 30), Budget{Unlimited, 1}},
+		{"parent tighter", NewBudget(75_000, 0), Budget{3_000, Unlimited}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			l := NewBudgetLedger(tt.task, NewBudget(0, 0))
+			l.RestoreSpend(Spend{Tokens: 60_000, Turns: 21})
+			if l.State().Plan || !l.BeginWrapup() {
+				t.Fatal("expected a forced wrap-up")
+			}
+			m := l.StartPlannerRound(true)
+			m.Record(llm.Usage{InputTokens: 12_000})
+			if got := m.Remaining(); got != tt.want {
+				t.Errorf("after first call remaining=%+v, want %+v", got, tt.want)
+			}
+			m.Record(llm.Usage{OutputTokens: 8_000})
+			if !m.Exhausted() || m.HardExhausted() {
+				t.Errorf("expected exhausted round below lifetime ceiling, remaining=%+v", m.Remaining())
+			}
+			h := wrapPlannerBudgetHooks(nil, BudgetRound{WrapUp: true, Meter: m})
+			if blocked, _, _ := h.PreToolUse(t.Context(), "node_detail", nil); !blocked {
+				t.Fatal("read allowed after the round spent its reserve")
+			}
+		})
+	}
+}
+
+func TestPlannerRoundReservationAndMetering(t *testing.T) {
+	// Exact config from #705: task 250k / 150 turns, intent 30k / 10 turns.
+	// Wrap-up reserve is max(5% = 12.5k, 20k) = 20k tokens, max(5% = 7, 2) = 7 turns.
+	l := NewBudgetLedger(NewBudget(250_000, 150), NewBudget(30_000, 10))
+	if st := l.State(); !st.Dispatch || !st.Plan || st.HardExhausted {
+		t.Fatalf("fresh state = %+v, want Dispatch=true Plan=true HardExhausted=false", st)
+	}
+
+	// Finish one normal planner round costing 35k tokens / 3 turns.
+	pm := l.StartPlannerRound(false)
+	pm.Record(llm.Usage{InputTokens: 10_000, OutputTokens: 2_000})
+	pm.Record(llm.Usage{InputTokens: 12_000, OutputTokens: 1_000})
+	pm.Record(llm.Usage{InputTokens: 9_000, OutputTokens: 1_000})
+	pm.Finish()
+	pm.Finish() // idempotent
+
+	st := l.State()
+	if st.PlannerEstimate != (Spend{35_000, 3}) {
+		t.Fatalf("PlannerEstimate = %+v, want {35000 3}", st.PlannerEstimate)
+	}
+
+	// Spend up to 195k total (55k remaining): still enough for one 30k worker
+	// (Dispatch=true), but not enough for a 35k planner round + 30k worker (Plan=false).
+	spend(l, 160_000)
+	st = l.State()
+	if !st.Dispatch || st.AtMargin || st.Plan {
+		t.Fatalf("at 55k remaining: Dispatch=%v AtMargin=%v Plan=%v, want Dispatch=true AtMargin=false Plan=false",
+			st.Dispatch, st.AtMargin, st.Plan)
+	}
+
+	// Normal planner round meter stops at the 20k wrap-up reserve (35k available above reserve).
+	pm2 := l.StartPlannerRound(false)
+	if got := pm2.Remaining(); got.Tokens != 35_000 || pm2.Exhausted() {
+		t.Fatalf("normal planner remaining = %+v exhausted=%v, want 35000 tokens", got, pm2.Exhausted())
+	}
+	pm2.Record(llm.Usage{InputTokens: 35_000}) // total spent 230k (remaining == 20k reserve)
+	if !pm2.Exhausted() || pm2.HardExhausted() {
+		t.Fatalf("at reserve: exhausted=%v hard=%v, want exhausted=true hard=false", pm2.Exhausted(), pm2.HardExhausted())
+	}
+
+	// Concurrent BeginWrapup exhausts any in-flight normal planner meter immediately.
+	l2 := NewBudgetLedger(NewBudget(250_000, 150), NewBudget(30_000, 10))
+	inFlight := l2.StartPlannerRound(false)
+	if inFlight.Exhausted() {
+		t.Fatal("fresh in-flight planner meter must not be exhausted")
+	}
+	l2.BeginWrapup()
+	if !inFlight.Exhausted() {
+		t.Fatal("BeginWrapup must exhaust in-flight normal planner meter")
+	}
+
+	// Wrap-up round meter does not alter PlannerEstimate, and HardExhausted flips
+	// once lifetime spend crosses task + wrap-up reserve (250k + 20k = 270k).
+	wm := l.StartPlannerRound(true)
+	if got := wm.Remaining(); got.Tokens != 20_000 || wm.Exhausted() {
+		t.Fatalf("wrap-up remaining = %+v exhausted=%v, want 20000 tokens", got, wm.Exhausted())
+	}
+	wm.Record(llm.Usage{InputTokens: 20_000}) // total spent 250k (remaining == 0, not yet hard ceiling)
+	if !wm.Exhausted() || wm.HardExhausted() {
+		t.Fatalf("at 100%% cap: exhausted=%v hard=%v, want exhausted=true hard=false", wm.Exhausted(), wm.HardExhausted())
+	}
+	wm.Record(llm.Usage{InputTokens: 20_000}) // total spent 270k == task + margin
+	if !wm.HardExhausted() || !l.State().HardExhausted {
+		t.Fatalf("at 270k (task+margin): HardExhausted=false, want true")
+	}
+	wm.Finish()
+	if got := l.State().PlannerEstimate; got != (Spend{35_000, 3}) {
+		t.Fatalf("wrap-up Finish modified PlannerEstimate to %+v, want {35000 3}", got)
+	}
+}
+
+func TestPlannerBudgetHooksAndTurnCap(t *testing.T) {
+	// Without a budget on ctx, turnCap and hooks are passthrough.
+	p := &Planner{maxTurns: 25}
+	if got := p.turnCap(context.Background()); got != 25 {
+		t.Fatalf("turnCap without budget = %d, want 25", got)
+	}
+	if got := wrapPlannerBudgetHooks(nil, BudgetRound{}); got != nil {
+		t.Fatalf("wrapPlannerBudgetHooks without budget = %#v, want nil", got)
+	}
+
+	// Normal round with turn budget clamps even unlimited planner maxTurns (0).
+	l := NewBudgetLedger(NewBudget(250_000, 10), NewBudget(30_000, 5)) // margin = 2 turns, 8 normal turns
+	pm := l.StartPlannerRound(false)
+	normalCtx := WithBudgetRound(context.Background(), BudgetRound{Meter: pm})
+	if got := (&Planner{maxTurns: 0}).turnCap(normalCtx); got != 8 {
+		t.Fatalf("normal turnCap with unlimited maxTurns = %d, want 8", got)
+	}
+
+	// Wrap-up round clamps unlimited turns to BudgetWrapupMaxTurns, and to
+	// BudgetMarginMinTurns when token budget is already at zero.
+	lTokOnly := NewBudgetLedger(NewBudget(100_000, 0), NewBudget(0, 0))
+	spend(lTokOnly, 80_000) // 20k reserve left
+	wm := lTokOnly.StartPlannerRound(true)
+	wrapCtx := WithBudgetRound(context.Background(), BudgetRound{WrapUp: true, Meter: wm})
+	if got := (&Planner{maxTurns: 0}).turnCap(wrapCtx); got != BudgetWrapupMaxTurns {
+		t.Fatalf("wrap-up turnCap with reserve remaining = %d, want %d", got, BudgetWrapupMaxTurns)
+	}
+	wm.Record(llm.Usage{InputTokens: 20_000}) // tokens now 0
+	if got := (&Planner{maxTurns: 0}).turnCap(wrapCtx); got != BudgetMarginMinTurns {
+		t.Fatalf("wrap-up turnCap at 0 tokens = %d, want %d", got, BudgetMarginMinTurns)
+	}
+
+	// Wrap-up hook blocks add_intent/set_goals/Bash even while reserve remains,
+	// allows read/judgment tools, and once exhausted allows only final judgment tools.
+	lWrap := NewBudgetLedger(NewBudget(100_000, 0), NewBudget(0, 0))
+	spend(lWrap, 80_000)
+	wm2 := lWrap.StartPlannerRound(true)
+	h := wrapPlannerBudgetHooks(nil, BudgetRound{WrapUp: true, Meter: wm2})
+	for _, blocked := range []string{"add_intent", "set_goals", "Bash", "WebFetch"} {
+		if ok, msg, _ := h.PreToolUse(context.Background(), blocked, nil); !ok || msg != PlannerBudgetWrapup {
+			t.Fatalf("wrap-up PreToolUse(%q) = (%v, %q), want blocked with PlannerBudgetWrapup", blocked, ok, msg)
+		}
+	}
+	for _, allowed := range []string{"node_detail", "prove_goal", "report_finding"} {
+		if ok, _, _ := h.PreToolUse(context.Background(), allowed, nil); ok {
+			t.Fatalf("wrap-up PreToolUse(%q) blocked while reserve remains", allowed)
+		}
+	}
+	wm2.Record(llm.Usage{InputTokens: 20_000}) // reserve exhausted
+	if ok, msg, _ := h.PreToolUse(context.Background(), "node_detail", nil); !ok || msg != PlannerBudgetWrapup {
+		t.Fatalf("exhausted wrap-up PreToolUse(node_detail) = (%v, %q), want blocked", ok, msg)
+	}
+	for _, allowed := range []string{"prove_goal", "goal_met", "report_finding", "update_finding_report"} {
+		if ok, _, _ := h.PreToolUse(context.Background(), allowed, nil); ok {
+			t.Fatalf("exhausted PreToolUse(%q) blocked final judgment tool", allowed)
+		}
+	}
+}
+
+type budgetCountingProvider struct{ calls int }
+
+func (p *budgetCountingProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.calls++
+	return llm.Message{Role: llm.RoleAssistant}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *budgetCountingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		p.calls++
+		yield(llm.StreamEvent{Type: llm.SEMessageStop, StopReason: "end_turn"}, nil)
+	}
+}
+
+func TestPlanningProviderHardExhaustedRefusesBeforeTransport(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(100_000, 0), NewBudget(0, 0))
+	pm := l.StartPlannerRound(false)
+	inner := &budgetCountingProvider{}
+	prov := &planningProvider{Provider: inner, budget: pm}
+
+	// Below hard ceiling (100k + 20k = 120k): request reaches inner provider.
+	if _, _, _, err := prov.Complete(context.Background(), llm.CompletionRequest{}); err != nil {
+		t.Fatalf("below ceiling Complete err = %v", err)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("below ceiling calls = %d, want 1", inner.calls)
+	}
+
+	// Exceed hard ceiling: both Complete and Stream fail closed with 0 transport calls.
+	pm.Record(llm.Usage{InputTokens: 120_000})
+	if _, _, _, err := prov.Complete(context.Background(), llm.CompletionRequest{}); !errors.Is(err, ErrTaskBudgetExhausted) {
+		t.Fatalf("hard-exhausted Complete err = %v, want ErrTaskBudgetExhausted", err)
+	}
+	var streamErr error
+	for _, err := range prov.Stream(context.Background(), llm.CompletionRequest{}) {
+		streamErr = err
+	}
+	if !errors.Is(streamErr, ErrTaskBudgetExhausted) {
+		t.Fatalf("hard-exhausted Stream err = %v, want ErrTaskBudgetExhausted", streamErr)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("hard-exhausted provider still invoked inner transport: calls=%d, want 1", inner.calls)
+	}
 }

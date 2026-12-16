@@ -3,7 +3,9 @@ package traffic
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
@@ -23,28 +25,79 @@ const paceWaitMax = 30 * time.Second
 // (egress.PaceUser), the client connection is marked; every request on it,
 // including those inside its tunnel, is then paced by the current noise
 // profile before it goes upstream. Unmarked connections are not paced here.
+// A plain-HTTP request for another host than the client connection's upstream
+// connection is sent on a connection of its own (otherUpstream).
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.Request == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil {
 		return
 	}
 	id := f.ConnContext.ClientConn.Id
-	if egress.IsPaceMarker(f.Request.Header.Get("Proxy-Authorization")) {
+	auth := f.Request.Header.Get("Proxy-Authorization")
+	if egress.IsPaceMarker(auth) {
+		s.paced.Store(id, struct{}{})
+	}
+	if s.t != nil && s.t.chainedConn(f.ConnContext.ClientConn) {
+		// Bash in a sandbox worker reaches the recording proxy through its
+		// task's egress proxy: paced as local Bash with the marker is.
 		s.paced.Store(id, struct{}{})
 	}
 	f.Request.Header.Del("Proxy-Authorization")
 	if f.Request.Method == http.MethodConnect || f.Request.URL == nil {
 		return
 	}
+	if s.t != nil {
+		s.t.rememberFlowTask(f)
+	}
+	if otherUpstream(f) {
+		f.UseSeparateClient = true
+	}
 	if _, marked := s.paced.Load(id); marked {
 		pace(f)
 	}
+	if s.t != nil {
+		s.t.rememberFlowStart(f)
+	}
 }
 
-// ClientDisconnected forgets a closed connection's mark, and asks for a sweep
-// of the request snapshots its flows may have left (rewrite_flow.go).
+// otherUpstream reports whether a plain-HTTP request names another host:port
+// than the upstream connection go-mitmproxy keeps for its client connection.
+// go-mitmproxy (v1.9.2) dials that connection for the host of the first
+// plain-HTTP request and sends every later request of the client connection
+// over it, unless an addon rewrote the URL. A keep-alive client (Go, curl)
+// shares one proxy connection across plain-HTTP hosts, so a request for host
+// b, with b's Cookie and Authorization headers, was delivered to host a. Such
+// a request takes go-mitmproxy's separate client instead, which dials the
+// request's own host through the same upstream proxy setting. Requests inside
+// an intercepted TLS tunnel are left alone: the tunnel names its server.
+func otherUpstream(f *mproxy.Flow) bool {
+	cc := f.ConnContext
+	if cc.ServerConn == nil || cc.ClientConn.Tls || !strings.EqualFold(f.Request.URL.Scheme, "http") {
+		return false
+	}
+	port := f.Request.URL.Port()
+	if port == "" {
+		port = "80"
+	}
+	return !strings.EqualFold(net.JoinHostPort(f.Request.URL.Hostname(), port), cc.ServerConn.Address)
+}
+
+// ClientConnected registers a new client connection, so its first request can
+// decide its upstream route (capture.go).
+func (s *sink) ClientConnected(c *mproxy.ClientConn) {
+	if s.t != nil {
+		s.t.connOpened(c)
+	}
+}
+
+// ClientDisconnected forgets a closed connection's mark and route, and asks
+// for a sweep of the request snapshots its flows may have left
+// (rewrite_flow.go).
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	if c != nil {
 		s.paced.Delete(c.Id)
+		if s.t != nil {
+			s.t.connClosed(c)
+		}
 	}
 	if s.t != nil {
 		s.t.snaps.requestSweep()

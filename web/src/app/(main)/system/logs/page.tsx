@@ -1,22 +1,69 @@
 "use client";
 
 import * as React from "react";
-import { Input } from "@/components/ui/input";
+
+import { toast } from "sonner";
+
+import { ScrollToEndArea } from "@/components/scroll-to-bottom-button";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { t } from "@/i18n";
 import { openSSE } from "@/lib/api";
+import { apiFetch, errorMessage } from "@/lib/api-fetch";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { t } from "@/i18n";
+
+import { HISTORY_LINES_MAX, initialLogsPageState, logsPageReducer } from "./_state/logs-page.reducer";
+
+const HISTORY_PAGE_SIZE = 200;
+const LIVE_BATCH_SIZE = 200;
+const LIVE_BATCH_MS = 40;
 
 // Mock demo: no backend SSE, so stuff in a few sample log lines.
 const MOCK_LOGS: LogLine[] = [
-  { seq: 1, ts: "2026-11-14T03:55:00Z", level: "info", tag: "engine", text: "ARTEX v0.6.0 backend listening on :8787 (workers=3)" },
-  { seq: 2, ts: "2026-11-14T03:55:01Z", level: "info", tag: "config", text: "LLM configured from DB: anthropic / claude-opus-4-8" },
-  { seq: 3, ts: "2026-11-14T03:56:10Z", level: "info", tag: "planner", text: "task t-acme-web: planning round 3, generated intent i-4" },
-  { seq: 4, ts: "2026-11-14T03:57:00Z", level: "warn", tag: "guard", text: "block bash: target out of bounds, out.evil.example is not in scope" },
-  { seq: 5, ts: "2026-11-14T03:57:30Z", level: "info", tag: "work#1", text: "report_finding: Default Credentials (high) saved to database" },
-  { seq: 6, ts: "2026-11-14T03:58:20Z", level: "error", tag: "work#3", text: "intercept: mysqldump matched a destructive rule, awaiting manual approval" },
+  {
+    seq: 1,
+    ts: "2026-11-14T03:55:00Z",
+    level: "info",
+    tag: "engine",
+    text: "ARTEX v0.6.0 backend listening on :8787 (workers=3)",
+  },
+  {
+    seq: 2,
+    ts: "2026-11-14T03:55:01Z",
+    level: "info",
+    tag: "config",
+    text: "LLM configured from DB: anthropic / claude-opus-4-8",
+  },
+  {
+    seq: 3,
+    ts: "2026-11-14T03:56:10Z",
+    level: "info",
+    tag: "planner",
+    text: "task t-acme-web: planning round 3, generated intent i-4",
+  },
+  {
+    seq: 4,
+    ts: "2026-11-14T03:57:00Z",
+    level: "warn",
+    tag: "guard",
+    text: "block bash: target out of bounds, out.evil.example is not in scope",
+  },
+  {
+    seq: 5,
+    ts: "2026-11-14T03:57:30Z",
+    level: "info",
+    tag: "work#1",
+    text: "report_finding: Default Credentials (high) saved to database",
+  },
+  {
+    seq: 6,
+    ts: "2026-11-14T03:58:20Z",
+    level: "error",
+    tag: "work#3",
+    text: "intercept: mysqldump matched a destructive rule, awaiting manual approval",
+  },
 ];
 
 const levelTone: Record<LogLine["level"], string> = {
@@ -38,82 +85,79 @@ function fmtTime(ts: string) {
 }
 
 export default function LogsPage() {
-  const [lines, setLines] = React.useState<LogLine[]>([]);
-  const [q, setQ] = React.useState("");
-  const [level, setLevel] = React.useState<"all" | LogLine["level"]>("all");
-  const [paused, setPaused] = React.useState(false);
-  const [loadingHistory, setLoadingHistory] = React.useState(false);
-  const [hasMore, setHasMore] = React.useState(false);
-  const bottom = React.useRef<HTMLDivElement>(null);
-  const stick = React.useRef(true);
+  const [state, dispatch] = React.useReducer(logsPageReducer, initialLogsPageState);
+  const { lines, paused, beforeId, hasMore } = state;
+  const { q, level } = state.filters;
+  const loadingHistory = state.requests.history.pending;
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
-
-  // Minimum db_id seen — used as the cursor for loading older history.
-  const minDbId = React.useMemo(() => {
-    let min = 0;
-    for (const l of lines) {
-      if (l.db_id && (min === 0 || l.db_id < min)) min = l.db_id;
-    }
-    return min;
-  }, [lines]);
+  const pending = React.useRef<LogLine[]>([]);
+  const historyRequest = React.useRef<AbortController | null>(null);
 
   // Live tail via SSE. on connect, replays whatever is in the ring (includes
   // DB-restored history from the last 100 rows written before restart).
   React.useEffect(() => {
     if (MOCK) {
-      setLines(MOCK_LOGS);
+      dispatch({ type: "linesReplaced", lines: MOCK_LOGS });
       return;
     }
     const es = openSSE("/api/logs/stream?since=0");
+    // Bound the queue even when a background tab throttles timers.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function flush() {
+      clearTimeout(timer);
+      timer = undefined;
+      const batch = pending.current;
+      pending.current = [];
+      if (batch.length) dispatch({ type: "linesReceived", lines: batch });
+    }
     es.onmessage = (e) => {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        pending.current.push(l);
+        if (pending.current.length >= LIVE_BATCH_SIZE) flush();
+        else timer ??= setTimeout(flush, LIVE_BATCH_MS);
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      es.close();
+      clearTimeout(timer);
+      pending.current = [];
+      historyRequest.current?.abort();
+    };
   }, []);
 
-  // Mark "has more" once we have any db_id in view.
-  React.useEffect(() => {
-    if (minDbId > 1) setHasMore(true);
-  }, [minDbId]);
+  function clearLogs() {
+    pending.current = [];
+    historyRequest.current?.abort();
+    historyRequest.current = null;
+    dispatch({ type: "cleared" });
+  }
 
   async function loadOlderHistory() {
-    if (loadingHistory) return;
-    setLoadingHistory(true);
+    if (!hasMore || historyRequest.current) return;
+    const request = new AbortController();
+    historyRequest.current = request;
+    dispatch({ type: "request/started", key: "history" });
     try {
-      const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      const res = await fetch(`/api/logs/history${params}`);
-      if (!res.ok) return;
-      const data = await res.json() as { items: LogLine[]; has_more: boolean };
-      if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
-        });
-      }
-      setHasMore(data.has_more ?? false);
+      const limit = Math.min(HISTORY_PAGE_SIZE, HISTORY_LINES_MAX - lines.length);
+      const res = await apiFetch(`/logs/history?before=${beforeId}&limit=${limit}`, { signal: request.signal });
+      if (!res.ok) throw new Error(await errorMessage(res, `${t("Failed to load")} (HTTP ${res.status})`));
+      const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
+      if (request.signal.aborted) return;
+      dispatch({ type: "olderLoaded", items: data.items ?? [], hasMore: data.has_more ?? false });
+    } catch (reason) {
+      if (request.signal.aborted) return;
+      // A 403 ForbiddenError carries the server message; a network failure carries its own.
+      toast.error((reason as Error)?.message ?? String(reason));
     } finally {
-      setLoadingHistory(false);
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        dispatch({ type: "request/finished", key: "history" });
+      }
     }
   }
 
@@ -125,10 +169,6 @@ export default function LogsPage() {
         (!needle || l.text.toLowerCase().includes(needle) || l.tag.toLowerCase().includes(needle)),
     );
   }, [lines, q, level]);
-
-  React.useEffect(() => {
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
-  }, [filtered, paused]);
 
   const counts = React.useMemo(() => {
     let warn = 0,
@@ -144,14 +184,16 @@ export default function LogsPage() {
     <div className="flex flex-1 flex-col gap-3">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">{t("System logs")}</h1>
-        <p className="text-muted-foreground text-sm">{t("Live backend log stream (planner / worker / database / traffic …)")}</p>
+        <p className="text-muted-foreground text-sm">
+          {t("Live backend log stream (planner / worker / database / traffic …)")}
+        </p>
       </div>
       <div className="flex flex-1 flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Input
             placeholder={t("Filter (text / tag)…")}
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => dispatch({ type: "queryChanged", q: e.target.value })}
             className="h-8 max-w-xs"
           />
           <div className="flex gap-1">
@@ -161,7 +203,7 @@ export default function LogsPage() {
                 size="sm"
                 variant={level === lv ? "default" : "outline"}
                 className="h-8"
-                onClick={() => setLevel(lv)}
+                onClick={() => dispatch({ type: "levelChanged", level: lv })}
               >
                 {lv === "all" ? t("All") : t(lv)}
               </Button>
@@ -171,26 +213,25 @@ export default function LogsPage() {
             size="sm"
             variant={paused ? "default" : "outline"}
             className="h-8"
-            onClick={() => setPaused((p) => !p)}
+            onClick={() => dispatch({ type: "pauseToggled" })}
           >
             {paused ? t("Paused") : t("Pause")}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button size="sm" variant="outline" className="h-8" onClick={clearLogs}>
             {t("Clear")}
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
             {t("{count} lines", { count: counts.total })} ·{" "}
-            <span className="text-amber-600 dark:text-amber-400">{t("{count} warnings", { count: counts.warn })}</span> ·{" "}
-            <span className="text-red-600 dark:text-red-400">{t("{count} errors", { count: counts.error })}</span>
+            <span className="text-amber-600 dark:text-amber-400">{t("{count} warnings", { count: counts.warn })}</span>{" "}
+            · <span className="text-red-600 dark:text-red-400">{t("{count} errors", { count: counts.error })}</span>
           </span>
         </div>
 
-        <div
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-          }}
-          className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
+        <ScrollToEndArea
+          autoScroll={!paused}
+          contentKey={filtered}
+          className="h-[calc(100vh-14rem)] rounded-lg border bg-card"
+          viewportClassName="p-2 font-mono text-xs leading-relaxed"
         >
           {hasMore && (
             <div className="flex justify-center py-2">
@@ -210,9 +251,7 @@ export default function LogsPage() {
           ) : (
             filtered.map((l) => {
               const body =
-                l.tag && l.text.startsWith("[" + l.tag + "]")
-                  ? l.text.slice(l.tag.length + 2).trimStart()
-                  : l.text;
+                l.tag && l.text.startsWith("[" + l.tag + "]") ? l.text.slice(l.tag.length + 2).trimStart() : l.text;
               return (
                 <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
@@ -225,8 +264,7 @@ export default function LogsPage() {
               );
             })
           )}
-          <div ref={bottom} />
-        </div>
+        </ScrollToEndArea>
       </div>
     </div>
   );

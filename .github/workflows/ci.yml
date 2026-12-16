@@ -4,23 +4,31 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  # Which areas a pull request changes. Each job below runs only for its area;
-  # pushes to main, and any failure of this job, run every job.
+  # Which areas a pull request, or a push to main, changes. Each job below runs
+  # only for its area; a manual run, and any failure of this job, run every job.
   changes:
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       go: ${{ steps.filter.outputs.go }}
       web: ${{ steps.filter.outputs.web }}
       python: ${{ steps.filter.outputs.python }}
       shell: ${{ steps.filter.outputs.shell }}
+      helm: ${{ steps.filter.outputs.helm }}
+      jepa: ${{ steps.filter.outputs.jepa }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'workflow_dispatch'
         with:
           predicate-quantifier: some-with-excludes
           filters: |
@@ -39,18 +47,34 @@ jobs:
             python:
               - '**/*.py'
               - 'scripts/benchmark/**'
+              - 'docs/examples/assessment-*.json'
+              - '.github/**'
+            # The chart, and the backend whose objects its admission policies admit.
+            helm:
+              - 'deploy/helm/**'
+              - 'sandbox/**'
+              - 'cmd/artex-runner/**'
+              - 'go.mod'
+              - 'go.sum'
+              - '.github/**'
+            # The world model sidecar, and the wire fixtures it shares with the Go client.
+            jepa:
+              - 'jepa_service/**'
+              - 'jepa/testdata/wire/**'
+              - 'Dockerfile.jepa'
               - '.github/**'
             # Added files too: a new top-level directory must appear in the bot summary.
             shell:
               - '**/*.sh'
               - 'scripts/**'
+              - 'web/package.json'
               - 'CHANGELOG.md'
               - '.github/**'
               - added: '**'
 
   go:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -69,27 +93,37 @@ jobs:
     env:
       ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
         run: |
           files=$(gofmt -l $(git ls-files '*.go'))
           if [ -n "$files" ]; then echo "gofmt required:"; echo "$files"; exit 1; fi
+      - name: Check Go module files and cached dependencies
+        run: |
+          go mod tidy -diff
+          go mod verify
       - run: go build ./...
+      - name: cross-compile the release targets
+        # release.yml builds darwin and windows binaries. A Linux-only build left
+        # a Linux-only syscall in a //go:build unix file, which broke the v0.7.1
+        # release after the tag was pushed.
+        run: |
+          GOOS=darwin  GOARCH=arm64 go build ./...
+          GOOS=darwin  GOARCH=amd64 go build ./...
+          GOOS=windows GOARCH=amd64 go build ./...
       - run: go vet ./...
-      # Skipped tests, tracked in issue #9:
-      # - TestGraphOverviewExpandsAssociatedCompanyScope,
-      #   TestCaptureApprovalLifecycle: fail on unmodified upstream code with a
-      #   fresh database.
-      # They now skip themselves in code (t.Skip with a pointer to the issue).
-      - name: go test
-        # -p 1: package test suites share the single postgres service; running
-        # them in parallel makes packages delete each other's rows (observed
-        # as rotating failures in the agent package). Serial package execution
-        # keeps the database state deterministic.
-        run: go test -p 1 ./...
+      - name: root permission migration regressions
+        # These tests otherwise skip under the ordinary non-root Go test job.
+        run: |
+          root_test_dir=$(mktemp -d)
+          chmod 755 "$root_test_dir"
+          trap 'sudo rm -rf "$root_test_dir"' EXIT
+          go test -race -c -o "$root_test_dir/server.test" ./server
+          sudo env -u ARTEX_PG_DSN "$root_test_dir/server.test" -test.v \
+            -test.run 'Test(PermissionMigration|RunDir|ShareTask|ShareRun|ShareWith|TaskArchiveRestoreRunDirOwnership|PrepareExecPrivilege|IsolationSelf|LockDown|OpenJepaDir)'
       - name: online index scripts
         # Apply and roll back scripts/sql on a database built here from
         # db/schema.sql and db/migrations. The job-level artextest database
@@ -104,18 +138,14 @@ jobs:
           psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.sql
           psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.rollback.sql
       - name: go test -race
-        # Race detector on the packages that pass under -race today. ./server
-        # joined once its suite was checked with -race against postgres and its
-        # test teardown fixed (#227, #228).
-        # Its own database: the plain run above leaves rows behind and the db tests
-        # are not idempotent across runs (duplicate llm_profiles names).
-        env:
-          ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
-
-        run: >-
-          go test -race -p 1 ./agent ./archivestore ./cmd/artex ./config ./db ./evidence ./guard
-          ./intercept ./llmpool ./llmrec ./mcphttp ./notify ./server ./sidequestion
-          ./traffic ./traffic/rewrite
+        # -p 1: package test suites share the single postgres service; running
+        # them in parallel makes packages delete each other's rows (observed
+        # as rotating failures in the agent package). Serial package execution
+        # keeps the database state deterministic.
+        # traffic/hookvm runs without -race: its memory-budget test counts the
+        # race detector's own allocations.
+        run: go test -race -p 1 $(go list ./... | grep -v '/traffic/hookvm$')
+      - run: go test ./traffic/hookvm
 
   # The go job above tests the version go.mod pins. A newer Go can break the
   # suite without any change to this repository: Go 1.27's compress/flate
@@ -130,7 +160,7 @@ jobs:
   # this becomes a required check.
   go-stable:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
     runs-on: ubuntu-latest
     continue-on-error: true
     services:
@@ -150,8 +180,8 @@ jobs:
     env:
       ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest?sslmode=disable
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
       - name: toolchain in use
@@ -178,35 +208,147 @@ jobs:
 
   shell:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.shell == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.shell == 'true') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # shellcheck is preinstalled on the ubuntu runners. -S warning: the scripts
       # currently have only info-level notes (intentional A && B || C chains in
       # update.sh, an unquoted glob in backup.sh's prune), so fail on warnings.
-      - run: shellcheck -S warning install.sh update.sh start.sh scripts/backup.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh
+      - run: shellcheck -S warning install.sh update.sh start.sh build.sh scripts/backup.sh scripts/rotate-secrets.sh scripts/test-rotate-secrets.sh scripts/verify.sh reset-password.sh scripts/extract-changelog-section.sh scripts/test-extract-changelog-section.sh .github/scripts/bot.sh scripts/test-bot-context.sh scripts/test-start-sh.sh scripts/test-docker-sock.sh scripts/test-runner-token.sh scripts/test-verify.sh scripts/test-build-packaging.sh deploy/helm/test/check.sh deploy/helm/test/e2e-k3d.sh
+      - run: bash scripts/test-verify.sh
+      - run: bash scripts/test-rotate-secrets.sh
       - run: bash scripts/test-extract-changelog-section.sh
+      # start.sh is the Docker ENTRYPOINT and runs under dash there, as /bin/sh does here.
+      - run: bash scripts/test-start-sh.sh
+      - run: bash scripts/test-build-packaging.sh
+      - run: bash scripts/test-docker-sock.sh
+      - run: bash scripts/test-runner-token.sh
       # The triage bot's repository summary must expose every top-level
       # directory; a truncated file list once made it deny that docs/ and
       # scripts/benchmark/ exist.
       - run: bash scripts/test-bot-context.sh
 
+  # The Helm chart without a cluster (deploy/helm/test/check.sh): lint, render
+  # and schema checks for each supported Kubernetes minor, the inputs the chart
+  # refuses, and its admission policies evaluated against every request
+  # sandbox/kube.go makes. The k3d end-to-end test (e2e-k3d.sh) is run by hand.
+  helm:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.helm == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Checked against digests pinned here, not against a checksums file
+      # downloaded with the archive (see the Dockerfile tools stage).
+      HELM_VERSION: v4.3.2
+      HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            deploy/helm/test/chartcheck/go.sum
+      - name: install helm and kubeconform
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  $RUNNER_TEMP/helm.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/helm.tgz" -C "$RUNNER_TEMP" linux-amd64/helm
+          install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" "$bin/helm"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/kubeconform.tgz" "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  $RUNNER_TEMP/kubeconform.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/kubeconform.tgz" -C "$bin" kubeconform
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: helm version --short && kubeconform -v
+      - name: go vet (chartcheck)
+        working-directory: deploy/helm/test/chartcheck
+        run: go vet ./...
+      - run: bash deploy/helm/test/check.sh
+        env:
+          OUT: ${{ runner.temp }}/helm-check
+      # The renders, logs and recorded requests, without the binary and schemas.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: helm-check
+          path: |
+            ${{ runner.temp }}/helm-check
+            !${{ runner.temp }}/helm-check/chartcheck
+            !${{ runner.temp }}/helm-check/kc-cache
+          retention-days: 7
+
+  # The world model sidecar (jepa_service, docs/jepa.md): its lock files, then
+  # its tests in the locked environment, with the CPU build of PyTorch that
+  # Dockerfile.jepa installs.
+  jepa:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.jepa == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: jepa_service
+    env:
+      # Checked against a digest pinned here, as for helm above. The version
+      # that wrote uv.lock: another one may write the lock differently.
+      UV_VERSION: 0.13.6
+      UV_SHA256: f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645
+      # The Python of setup-python below, the one of the image.
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: install uv
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/uv.tgz" "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${UV_SHA256}  $RUNNER_TEMP/uv.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/uv.tgz" -C "$RUNNER_TEMP" uv-x86_64-unknown-linux-gnu/uv
+          install -m 0755 "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu/uv" "$bin/uv"
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: uv --version
+      # uv.lock follows pyproject.toml, and requirements.lock, which the image
+      # installs with --require-hashes, is the export of uv.lock.
+      - name: lock files are up to date
+        run: |
+          uv lock --check
+          uv export --quiet --frozen --no-dev --extra model --no-emit-project --no-header --format requirements-txt -o "$RUNNER_TEMP/requirements.lock"
+          diff -u requirements.lock "$RUNNER_TEMP/requirements.lock"
+      # Only what uv.lock pins, with its hashes. The tests read the package from
+      # src/ (pyproject.toml), so it is not installed: installing it would fetch
+      # a build backend that no lock pins.
+      - run: uv sync --frozen --extra model --no-install-project
+      - run: uv run --no-sync pytest
+
   web:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.web == 'true') }}
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npx biome ci .
       - run: npx tsc --noEmit
       - run: npm run test:polling
       - run: npm run test:replay
@@ -216,20 +358,35 @@ jobs:
       - run: npm run test:auth
       - run: npm run test:tamper-hooks
       - run: npm run test:i18n
+      - run: npm run test:theme-colors
       - run: npm run test:navigation
       - run: npm run test:chat-filter
       - run: npm run test:bash
       - run: npm run test:openai-compatible
+      - run: npm run test:reducers
+      - run: npm run test:scope-approval
+      - run: npm run test:coverage-frontier
+      - run: npm run test:task-egress-view
+      - run: npm run test:activity-merge
+      - run: npm run test:chat-mentions
+      - run: npm run test:format
+      - run: npm run test:http-href
+      - run: npm run test:markdown
+      - run: npm run test:scroll-to-bottom
+      - run: npm run test:query
       - run: npm run build:static
 
   python:
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.python == 'true') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: python3 scripts/posture_check_test.py
+      - run: python3 scripts/test_xbow_bench.py
+      - run: python3 -m unittest discover -s scripts -p 'test_assessment_waf_check.py' -v
       - run: python3 -m unittest discover -s scripts/benchmark -p 'test_*.py' -v
+      - run: python3 -m unittest discover -s scripts/submission_review -p 'test_*.py' -v

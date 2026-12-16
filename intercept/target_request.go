@@ -3,6 +3,7 @@ package intercept
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -44,6 +45,10 @@ type TargetRequest struct {
 	// RedirectFrom is the origin (host:port) of the redirect that leads to the
 	// target; empty when the call names the target itself.
 	RedirectFrom string
+	// NameOnly: the check that raised the request decides traffic a proxy
+	// carries, so the proxy chooses the address. Never set for a connection
+	// the platform opens itself.
+	NameOnly bool
 }
 
 // TargetResult is the outcome of RequestTargets. Code is empty when every
@@ -64,15 +69,35 @@ type TargetResult struct {
 }
 
 func (s TargetScope) ref() (db.TargetScopeRef, error) {
-	ref := db.TargetScopeRef{ConversationID: s.ConversationID}
+	ref := db.TargetScopeRef{}
 	if s.TaskID != "" {
+		if s.ConversationID != 0 {
+			return ref, fmt.Errorf("target scope: task and conversation scopes cannot be combined")
+		}
 		id, err := strconv.ParseInt(s.TaskID, 10, 64)
 		if err != nil {
 			return ref, fmt.Errorf("target scope: task id %q: %w", s.TaskID, err)
 		}
+		if id <= 0 {
+			return ref, fmt.Errorf("target scope: task id must be positive")
+		}
 		ref.TaskID = id
+		return ref, nil
 	}
+	if s.ConversationID <= 0 {
+		return ref, fmt.Errorf("target scope: a positive task id or conversation id is required")
+	}
+	ref.ConversationID = s.ConversationID
 	return ref, nil
+}
+
+// turbo returns the live Turbo flag of a task scope, and nil for a scope that
+// has no Turbo mode: a conversation, or a task scope built without the flag.
+func (s TargetScope) turbo() func() bool {
+	if s.TaskID == "" {
+		return nil
+	}
+	return s.Turbo
 }
 
 // scopeName is how a request text names what an approval is bound to.
@@ -97,7 +122,10 @@ type targetWaiter struct {
 // row and emits the approval card once; later calls for the same key attach to
 // that row and wait on it. A request is durable and host-level: a call that
 // stops waiting (bound elapsed, cancelled) leaves it open, and a later approval
-// still creates the pin. Nothing here ever pins: only Decide does, on a click.
+// still creates the pin. Nothing here ever pins: only a decision does, a click
+// (Decide) or, in a task in Turbo mode, the automatic acceptance of the request
+// (turboAccept), which this call asks for as soon as the row is open and again
+// if the mode is switched on while it waits.
 //
 // ask is the pending ask of a rule or of the judge for the same call, nil when
 // there is none. It is merged into the first row this call creates, so one
@@ -110,9 +138,11 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		return TargetResult{Code: TargetGateUnavailable, Reason: err.Error()}
 	}
 	// An approval pins the addresses the request displays, so a request without
-	// any is never opened: approving it would pin nothing.
+	// any is never opened: approving it would pin nothing. The one exception is
+	// a name nothing approved, which the check does not resolve: it is requested
+	// by name, and Decide resolves it once a human approved it.
 	for _, t := range targets {
-		if len(t.ResolvedIPs) == 0 {
+		if len(t.ResolvedIPs) == 0 && (t.Kind != TargetDomain || t.Pin != nil) {
 			return TargetResult{Code: TargetResolveFailed, Host: t.Host, Port: t.Port,
 				Reason: "no address was resolved for " + targetName(t) + ", and an approval never pins an empty address list"}
 		}
@@ -120,6 +150,13 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 	if scope.WaitBound <= 0 {
 		// A call that never waits cannot own a call-bound row.
 		ask = nil
+	}
+	// The gate is read live: switched off since the call was checked, it no
+	// longer applies, and switched off while the call waits, it releases the
+	// call (#804).
+	gateOn := scope.Enabled
+	if gateOn != nil && !gateOn() {
+		return TargetResult{}
 	}
 
 	var res TargetResult
@@ -154,7 +191,61 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		res.Code, res.Host, res.Port, res.PendingID, res.Reason = code, w.target.Host, w.target.Port, w.id, reason
 		return res
 	}
+	const gateOffSettleReason = "the target gate was switched off while the call waited; nothing was pinned"
+	const mergedGateOffReason = "the target gate was switched off while the call waited and the merged approval was not given; retry the call"
+	settleGateOff := func() error {
+		for _, w := range waiters {
+			if w.id != 0 {
+				if _, err := i.settleTargetRequest(w.id, "denied", gateOffSettleReason); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	// Switched off while the rows were opened: the manager's close may have
+	// run before them, so close them here, as a waiting call does.
+	if gateOn != nil && !gateOn() {
+		if err := settleGateOff(); err != nil {
+			return blocked(waiters[0], TargetGateUnavailable, err.Error())
+		}
+		if merged != nil {
+			return blocked(merged, TargetApprovalPending, mergedGateOffReason)
+		}
+		return res
+	}
+	// Turbo: the open requests of a task in Turbo mode are accepted now, by the
+	// decision a click takes. A request it does not decide (a merged human-only
+	// ask, or the mode switched off in between) is waited on as usual.
+	turbo := scope.turbo()
+	turboOn := turbo != nil && turbo()
+	if turboOn {
+		for _, w := range waiters {
+			if w.id == 0 {
+				continue
+			}
+			err := i.turboAccept(w.id)
+			switch {
+			case err == nil, errors.Is(err, db.ErrTurboNotApplied):
+			case errors.Is(err, ErrTargetAddressBlocked):
+				// Closed as denied by the system: an asset block rule refuses an
+				// address the name resolved to, in a Turbo task as in any other.
+				return blocked(w, TargetRuleBlocked, blockedAddressReason(w.target))
+			case errors.Is(err, db.ErrTargetPinEmpty):
+				// Before ErrAlreadyDecided: a name that does not exist closes the
+				// row as denied by the system and wraps both.
+				return blocked(w, TargetResolveFailed, unresolvedNameReason(w.target))
+			case errors.Is(err, ErrAlreadyDecided):
+				// Decided in between, or closed with the gate: the wait reads it.
+			default:
+				return blocked(w, TargetGateUnavailable, err.Error())
+			}
+		}
+	}
 	if scope.WaitBound <= 0 {
+		if turboOn && i.targetsAllowed(waiters) {
+			return res
+		}
 		return blocked(waiters[0], TargetApprovalPending, "this call does not wait for approvals; the request stays open")
 	}
 	bound := time.NewTimer(scope.WaitBound)
@@ -173,8 +264,16 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 			ruleTimeout = timer.C
 		}
 		status, reason := "", ""
-		switch st := i.awaitTarget(ctx, merged.id, bound.C, ruleTimeout); st {
+		switch st := i.awaitTarget(ctx, merged.id, bound.C, ruleTimeout, gateOn, turbo); st {
 		case "allowed":
+		case waitGateOff:
+			if err := settleGateOff(); err != nil {
+				return blocked(merged, TargetGateUnavailable, err.Error())
+			}
+			if i.targetAllowed(merged.id) {
+				break
+			}
+			return blocked(merged, TargetApprovalPending, mergedGateOffReason)
 		case waitRuleTimeout:
 			status, reason = "timeout", "approval timed out"
 			if mergedAsk.TimeoutAction == "allow" {
@@ -186,6 +285,10 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 			status, reason = "denied", "work cancelled"
 		case waitGone:
 			return blocked(merged, TargetGateUnavailable, "the approval request no longer exists")
+		case waitRuleBlocked:
+			return blocked(merged, TargetRuleBlocked, blockedAddressReason(merged.target))
+		case waitResolveFailed:
+			return blocked(merged, TargetResolveFailed, unresolvedNameReason(merged.target))
 		default:
 			return blocked(merged, TargetDenied, "the request was denied")
 		}
@@ -195,11 +298,11 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 		}
 	}
 
-	for _, w := range waiters {
+	for n, w := range waiters {
 		if w == merged || w.id == 0 {
 			continue
 		}
-		st := i.awaitTarget(ctx, w.id, bound.C, nil)
+		st := i.awaitTarget(ctx, w.id, bound.C, nil, gateOn, turbo)
 		if (st == "denied" || st == "timeout") && !w.created && i.wasMerged(w.id) {
 			// The row this call attached to was bound to another call and closed
 			// with it. That says nothing about the host: ask once more, with a
@@ -211,17 +314,30 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 			if retry.id == 0 {
 				continue
 			}
-			w = retry
-			st = i.awaitTarget(ctx, w.id, bound.C, nil)
+			// Kept in waiters, so a gate-off release closes it too.
+			w, waiters[n] = retry, retry
+			st = i.awaitTarget(ctx, w.id, bound.C, nil, gateOn, turbo)
 		}
 		switch st {
 		case "allowed":
+		case waitGateOff:
+			if err := settleGateOff(); err != nil {
+				return blocked(w, TargetGateUnavailable, err.Error())
+			}
+			if i.targetAllowed(w.id) {
+				continue
+			}
+			return res
 		case waitElapsed:
 			return blocked(w, TargetApprovalPending, "no approval within the wait bound; the request stays open")
 		case waitCancelled:
 			return blocked(w, TargetApprovalPending, "work cancelled; the request stays open")
 		case waitGone:
 			return blocked(w, TargetGateUnavailable, "the approval request no longer exists")
+		case waitRuleBlocked:
+			return blocked(w, TargetRuleBlocked, blockedAddressReason(w.target))
+		case waitResolveFailed:
+			return blocked(w, TargetResolveFailed, unresolvedNameReason(w.target))
 		default:
 			return blocked(w, TargetDenied, "the request was denied")
 		}
@@ -233,12 +349,10 @@ func (i *Interceptor) RequestTargets(ctx context.Context, scope TargetScope, too
 // call writes the row it emits the approval card; an attaching call writes and
 // emits nothing, and never rewrites the addresses a human may be reading.
 func (i *Interceptor) openTargetRequest(ctx context.Context, ref db.TargetScopeRef, scope TargetScope, toolName string, input []byte, t TargetRequest, ask *Decision) (*targetWaiter, error) {
-	i.mu.RLock()
-	proxied := i.upstreamProxy
-	i.mu.RUnlock()
-	// Behind the upstream proxy the proxy chooses the address: the approval is
-	// for the name, and the pin created from this row says so.
-	nameOnly := proxied != nil && proxied()
+	// Raised for traffic a proxy carries, the approval covers the name for that
+	// traffic, and the row and the pin record it. Raised for a connection the
+	// platform opens itself, it is never name-only.
+	nameOnly := t.NameOnly
 
 	dec := Decision{Action: "ask"}
 	if ask != nil {
@@ -298,24 +412,70 @@ const (
 	waitRuleTimeout = "wait_rule_timeout" // the timeout of a merged ask
 	waitCancelled   = "wait_cancelled"    // the call's context
 	waitGone        = "wait_gone"         // the row no longer exists (its conversation was deleted)
+	// waitGateOff means the scope's target gate was switched off while waiting.
+	waitGateOff = "wait_gate_off"
+	// waitRuleBlocked means Turbo asked for the acceptance of the row while the
+	// call waited, and an asset block rule refuses an address its name resolved
+	// to: the row is closed as denied by the system.
+	waitRuleBlocked = "wait_rule_blocked"
+	// waitResolveFailed means Turbo asked for the acceptance of the row while
+	// the call waited, and its name does not exist: the row is closed as
+	// denied by the system.
+	waitResolveFailed = "wait_resolve_failed"
 )
 
 // awaitTarget waits for the decision on one request row and returns its status
 // (allowed | denied | timeout) or the way the wait ended. It never settles the
 // row. The row is re-read before each wait: that covers a decision taken before
 // the waiter registered, and one taken on another instance.
-func (i *Interceptor) awaitTarget(ctx context.Context, id int64, bound, ruleTimeout <-chan time.Time) string {
+//
+// turbo is the live Turbo flag of the scope, nil when it has none. The first
+// time the wait sees it on, it asks once for the automatic acceptance of the
+// row (turboAccept): that covers a mode switched on while the call waits, and a
+// row this call attached to after it was opened. A row Turbo does not decide
+// keeps waiting for a human.
+func (i *Interceptor) awaitTarget(ctx context.Context, id int64, bound, ruleTimeout <-chan time.Time, enabled, turbo func() bool) string {
 	ch := i.pending.add(id)
 	defer i.pending.remove(id, ch)
 	poll := time.NewTicker(targetPollInterval)
 	defer poll.Stop()
+	turboTried := false
 	for {
 		row, err := i.db.GetInterceptPending(id)
 		if err == nil && row == nil {
 			return waitGone
 		}
 		if err == nil && row.Status != "pending" {
+			// A human decision that won the race still counts.
+			if row.DecidedBy != "system" {
+				return row.Status
+			}
+			if enabled != nil && !enabled() {
+				return waitGateOff
+			}
+			// The persisted reason wins when another instance closed the row
+			// before this instance observed the gate flag change.
+			detail, detailErr := i.db.GetInterceptDetail(id)
+			if detailErr == nil && detail != nil && detail.Audit != nil && detail.Audit.DecisionReason == db.TargetGateDisabledReason {
+				return waitGateOff
+			}
 			return row.Status
+		}
+		if enabled != nil && !enabled() {
+			return waitGateOff
+		}
+		if turbo != nil && !turboTried && turbo() {
+			turboTried = true
+			switch err := i.turboAccept(id); {
+			case err == nil:
+				continue // decided: the next read returns it
+			case errors.Is(err, ErrTargetAddressBlocked):
+				return waitRuleBlocked
+			case errors.Is(err, ErrAlreadyDecided) && errors.Is(err, db.ErrTargetPinEmpty):
+				// The name does not exist and the row was closed. Any other
+				// lookup failure leaves the row open for a human.
+				return waitResolveFailed
+			}
 		}
 		select {
 		case <-ch:
@@ -334,17 +494,60 @@ func (i *Interceptor) awaitTarget(ctx context.Context, id int64, bound, ruleTime
 // leaving, and wakes the calls attached to it. It reports whether the row was
 // still open; a merged row closed this way never pins.
 func (i *Interceptor) settleMerged(id int64, status, reason string) bool {
+	resolved, _ := i.settleTargetRequest(id, status, reason)
+	return resolved
+}
+
+// settleTargetRequest closes one target request on behalf of the system and
+// wakes every local call waiting on it.
+func (i *Interceptor) settleTargetRequest(id int64, status, reason string) (bool, error) {
 	resolved, err := i.db.ResolveIntercept(id, status, "deny", reason, "system")
 	if err != nil || !resolved {
-		return false
+		return false, err
 	}
 	i.pending.resolve(id, false)
-	return true
+	return true, nil
+}
+
+// CloseTargetRequests closes every open target request in scope and wakes the
+// local calls waiting on the rows. Calls on other instances wake on their poll.
+func (i *Interceptor) CloseTargetRequests(scope db.TargetScopeRef, reason string) error {
+	ids, err := i.db.CloseTargetRequests(scope, reason)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		i.pending.resolve(id, false)
+	}
+	return nil
 }
 
 func (i *Interceptor) targetAllowed(id int64) bool {
 	row, err := i.db.GetInterceptPending(id)
 	return err == nil && row != nil && row.Status == "allowed"
+}
+
+// blockedAddressReason is the model-facing reason of a request Turbo could not
+// accept because an asset block rule refuses an address of its name.
+func blockedAddressReason(t TargetRequest) string {
+	return targetName(t) + " resolved to an address an asset rule blocks; nothing was pinned"
+}
+
+// unresolvedNameReason is the model-facing reason of a request Turbo could not
+// accept because its name did not resolve.
+func unresolvedNameReason(t TargetRequest) string {
+	return targetName(t) + " did not resolve on approval; nothing was pinned"
+}
+
+// targetsAllowed reports whether every request the call holds is allowed. A
+// waiter without a row was decided in between and is left to the next check.
+func (i *Interceptor) targetsAllowed(waiters []*targetWaiter) bool {
+	for _, w := range waiters {
+		if w.id != 0 && !i.targetAllowed(w.id) {
+			return false
+		}
+	}
+	return true
 }
 
 func (i *Interceptor) wasMerged(id int64) bool {
@@ -375,17 +578,23 @@ func targetReason(scope TargetScope, t TargetRequest, ask *Decision, nameOnly bo
 		name += " (port not declared: every port)"
 	}
 	ips := strings.Join(t.ResolvedIPs, ", ")
-	if t.Pin != nil {
+	switch {
+	case t.Pin != nil:
 		fmt.Fprintf(&b, "Target %s is pinned for %s (pin v%d: %s) and now resolves to %s (resolver: %s).",
 			name, bound, t.Pin.Version, strings.Join(t.Pin.PinnedIPs, ", "), ips, t.Resolver)
-	} else {
+		fmt.Fprintf(&b, " Approving pins these addresses for %s until revoked.", bound)
+	case len(t.ResolvedIPs) == 0:
+		fmt.Fprintf(&b, "Target %s is not approved for %s. The platform has not resolved it: a name nothing approved is not looked up.", name, bound)
+		fmt.Fprintf(&b, " Approving resolves the name once and pins the addresses it answers then for %s until revoked.", bound)
+	default:
 		fmt.Fprintf(&b, "Target %s is not approved for %s. It resolves to %s (resolver: %s).", name, bound, ips, t.Resolver)
+		fmt.Fprintf(&b, " Approving pins these addresses for %s until revoked.", bound)
 	}
-	fmt.Fprintf(&b, " Approving pins these addresses for %s until revoked.", bound)
 	if nameOnly {
-		b.WriteString(" Egress goes through the upstream proxy, which chooses the address it connects to." +
-			" The addresses listed are what the platform resolved. This approval is name-only." +
-			" The platform does not bind the connection to these addresses.")
+		b.WriteString(" This call's traffic goes through a proxy, which chooses the address it connects to." +
+			" The addresses listed are what the platform resolved. For traffic through a proxy this approval is name-only:" +
+			" the platform does not bind that connection to these addresses." +
+			" A connection the platform opens itself, without a proxy, still goes only to the addresses listed.")
 	}
 	return b.String()
 }
