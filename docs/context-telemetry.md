@@ -32,7 +32,7 @@ Every enabled `Stream` and `Complete` call measures the assembled `llm.Completio
   - `norma`'s `CompletionRequest.System` is a slice of segments that `llm.joinSystem` trims (`strings.TrimSpace`), drops when empty, and joins with blank lines (`"\n\n"`). `MeasureContext` applies the exact same trim, drop-empty, and `"\n\n"` join rules per slice.
   - When `DynamicBoundary > 0`, `System` is split at `b = min(DynamicBoundary, len(System))`: `System[:b]` is measured into `system_static_bytes` and `System[b:]` into `system_dynamic_bytes`.
   - When `DynamicBoundary <= 0`, there is no provider-visible cache split, so the entire `System` slice is measured as one block in `system_static_bytes` and `system_dynamic_bytes` is `0`.
-  - **Why this choice**: `agent/deferred.go` returns `boundary = 0` when no global deferred-MCP block exists and `boundary = len(system)` when one does. Placing the single unsplit block in `system_static_bytes` ensures `system_static_bytes + system_dynamic_bytes` always equals total system bytes and `system_dynamic_bytes > 0` strictly signals a dynamic suffix placed after a cache breakpoint.
+  - **Why this choice**: placing the single unsplit block in `system_static_bytes` ensures `system_static_bytes + system_dynamic_bytes` always equals total system bytes, and `system_dynamic_bytes` measures only what sits after a cache breakpoint. The boundary covers all of the agent's segments (`agent/deferred.go` sets `len(system)`; the goal decomposer sets 1 for its single segment). The planner, worker, chat and main agent turn on the untrusted-output boundary (on by default), so their one segment after it is the constant note `norma` appends (about 270 bytes); the goal decomposer does not, so its `system_dynamic_bytes` is 0. The opt-in `ARTEX_CACHE_PREFIX` worker split also moves the per-intent tail after the boundary.
 - **`tool_count` & `tools_bytes`**: `len(req.Tools)` and `len(json.Marshal(req.Tools))` (`0` when no tools). Go's `encoding/json` sorts map keys deterministically.
 - **`message_count`, `messages_user_bytes`, `messages_assistant_bytes`, `messages_other_bytes`, `last_message_bytes`**: each `llm.Message` is measured by `len(json.Marshal(msg))` and accumulated by role (`user`, `assistant`, or other); `last_message_bytes` is the serialized byte size of the final message.
 - **`tool_result_bytes`**: serialized byte length of `tool_result` content blocks inside messages. Reported as an **informational subset** of `messages_user_bytes` (not added to the partition denominator, avoiding double counting).
@@ -122,7 +122,7 @@ ORDER BY input_tokens DESC;
 - **Recommendation: Proceed with a surgical `worker` prefix split (`ARTEX_CACHE_PREFIX`); verify `planner` cross-round cache behavior and `ARTEX_COMPACTION_MEMO` with live `ARTEX_CONTEXT_TELEMETRY=1` data before changing them.**
 - **Actual system-prompt volatility by lane (built-in prompts)**:
 
-  `system_dynamic` is **0.0%** across all lanes today because `agent/deferred.go` sets `DynamicBoundary = 0` (no global deferred MCP) or `len(system)` (everything before the boundary). Auditing the built-in templates and assembly in `agent/worker.go` and `agent/planner.go` shows what actually varies:
+  In production `system_dynamic` holds only the constant untrusted-output note (about 270 bytes, on the lanes that turn that boundary on), because `agent/deferred.go` always sets `DynamicBoundary = len(system)`; the opt-in `ARTEX_CACHE_PREFIX` worker split sets it to 1 and moves the per-intent tail after it. The 0.0% in the table comes from the representative fixture (`TestLLMContextRepresentativeFixtureReport`), which does not model `system_dynamic`. Auditing the built-in templates and assembly in `agent/worker.go` and `agent/planner.go` shows what actually varies:
 
   | Lane | Stable per task | Volatile per intent / round |
   |---|---|---|
@@ -137,12 +137,12 @@ ORDER BY input_tokens DESC;
 
 ---
 
-## Phase C: Worker Cache Prefix Split (`ARTEX_CACHE_PREFIX=1`)
+## Phase C: Worker Cache Prefix Split (`ARTEX_CACHE_PREFIX`)
 
-`ARTEX_CACHE_PREFIX=1` (accepts `1`, `true`, `on`, `yes`, case-insensitive; **off by default**) enables a minimal, zero-reordering system-prompt split for the **`worker`** lane only so sibling workers in the same task share a cacheable static prefix without changing the text visible to the model:
+`ARTEX_CACHE_PREFIX` (**on by default**; set to `0`, `false`, `off`, or `no`, case-insensitive, to opt out) enables a minimal, zero-reordering system-prompt split for the **`worker`** lane only so sibling workers in the same task share a cacheable static prefix without changing the text visible to the model:
 
 - **Static segment (`System[0]`, before `DynamicBoundary = 1`)**: `body + untrustedContentTail + workerTrafficBlock`.
 - **Dynamic segment (`System[1]`, after `DynamicBoundary = 1`)**: `workerArtifactSpec(runDir) + noiseProfileBlock + lessons + constraints + renderIntentTask(intent) + target assets + launch instruction + FindingGuidance + <available-deferred-tools>` (in exact original order). The leading `"\n\n"` from `workerArtifactSpec` is absorbed because providers join segments with `"\n\n"`, keeping `strings.Join(System, "\n\n")` byte-identical to the legacy unsplit prompt.
-- **Unchanged**: When `ARTEX_CACHE_PREFIX` is unset/false, worker segments and `DynamicBoundary` are byte-identical to the legacy layout. `planner`, `mainagent`, `chat`, and `goals` are completely unchanged regardless of the flag.
+- **Opt-out / unchanged**: Setting `ARTEX_CACHE_PREFIX=0` restores the legacy unsplit segments and `DynamicBoundary`. `planner`, `mainagent`, `chat`, and `goals` are completely unchanged regardless of the flag.
 - **Custom prompts caveat**: The split covers only the built-in suffix starting at `workerArtifactSpec(runDir)`. If an operator customizes the `worker` prompt in the database to include `{{.Now}}` (1-second resolution), that timestamp remains inside `System[0]` and will keep the static prefix volatile across spawns.
-- **Measuring live impact**: Enable both `ARTEX_CONTEXT_TELEMETRY=1` and `ARTEX_CACHE_PREFIX=1` on real tasks and compare `system_static` / `system_dynamic` shares and `cache_read_ratio` via `GET /api/llm/context/summary`.
+- **Measuring live impact**: Enable `ARTEX_CONTEXT_TELEMETRY=1` on real tasks and compare `system_static` / `system_dynamic` shares and `cache_read_ratio` via `GET /api/llm/context/summary`.

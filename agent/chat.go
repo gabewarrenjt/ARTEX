@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,15 +119,21 @@ func chatBaseTools(agentKey, workDir string) []actool.CoreTool {
 	return defaultTools(workDir) // file tools confined to sessionWorkDir (filetools.go)
 }
 
-// assembleChatTools builds the final tool list for a chat agent run.
-func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string) ([]actool.CoreTool, DeferredInfo, func()) {
+// assembleChatTools builds the final tool list for a chat agent run. noSandbox
+// withholds Bash and WebFetch, which cannot run without a task sandbox.
+func assembleChatTools(ctx context.Context, agentKey, workDir, proxyAddr, proxyCACert string, noSandbox bool) ([]actool.CoreTool, DeferredInfo, func()) {
 	base := chatBaseTools(agentKey, workDir)
+	if noSandbox {
+		base = slices.DeleteFunc(base, func(t actool.CoreTool) bool { return t.Name() == "Bash" })
+	}
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
-	if !isOrchestrationChatAgent(agentKey) {
+	if !isOrchestrationChatAgent(agentKey) && agentKey != "reporter" && !noSandbox {
 		tools = withWebFetch(ctx, tools, proxyAddr, proxyCACert) // WebFetch: routed through the recording proxy for tracing; loads the proxy CA to verify MITM-resigned HTTPS certificates; every redirect hop is gated
 	}
 	return tools, def, cleanup
 }
+
+const chatNoSandboxNote = "\n**Command execution unavailable**: ARTEX_SANDBOX=required and this standalone conversation has no sandbox, so Bash, WebFetch and custom command, script and HTTP tools are not offered here. Do not attempt shell commands or network requests; if the work needs them, tell the operator to run it as a task."
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
 // DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
@@ -170,9 +178,9 @@ func sessionDirInside(workDir, sessionWorkDir string) bool {
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
-	// gate the global web-search opts by this agent's own flag.
+	// gate the global web-search opts by this agent's own flag (reporter is always read-only).
 	ws := c.webSearch
-	if !webSearch {
+	if !webSearch || agentKey == "reporter" {
 		ws.Enabled = false
 	}
 
@@ -185,6 +193,21 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if !sessionDirInside(c.workDir, sessionWorkDir) {
 		return "", fmt.Errorf("invalid session id %q", sessionID)
 	}
+	// Sandboxed retests share the runner's task workspace with file tools. Bind
+	// this exception to the retester, conversation, and exact task directory;
+	// ordinary conversations keep the sessions/ boundary above.
+	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.HasPrefix(info.TaskID, "retest-") {
+		raw, isConversation := strings.CutPrefix(sessionID, "conv-")
+		id, err := strconv.ParseInt(raw, 10, 64)
+		taskID := "retest-" + raw
+		taskDir := filepath.Join(c.workDir, "tasks", taskID)
+		if agentKey != db.FindingRetestAgentKey || !isConversation ||
+			err != nil || id <= 0 || strconv.FormatInt(id, 10) != raw ||
+			info.TaskID != taskID || info.TaskDir != taskDir {
+			return "", fmt.Errorf("invalid retest workspace for session %q", sessionID)
+		}
+		sessionWorkDir = taskDir
+	}
 	// A run directory like the task ones, created the same way (makeRunDir).
 	makeRunDir(c.workDir, sessionWorkDir)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
@@ -193,7 +216,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// agents (auto) receive only the orchestration/domain tools wired by
 	// AugmentTools / ToolResolve.
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
-	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert)
+	noSandbox := SandboxContextMissing(ctx)
+	tools, def, cleanup := assembleChatTools(ctx, agentKey, c.workDir, c.proxyAddr, c.proxyCACert, noSandbox)
 	defer cleanup()
 
 	var bashEnv []string
@@ -201,7 +225,14 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
 	}
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	systemPrompt := chatSystem(agentKey, c.workDir, sessionWorkDir)
+	if !isOrchestrationChatAgent(agentKey) && noSandbox {
+		systemPrompt += chatNoSandboxNote
+	}
+	if info, ok := SandboxRunInfoFromContext(ctx); ok && strings.HasPrefix(info.TaskID, "retest-") {
+		systemPrompt += "\n**Sandbox paths**: Bash runs in /workspace, which is the same directory as the file-tool working directory above. Prefer relative paths when sharing files between Bash and file tools; their absolute path prefixes differ."
+	}
+	system, boundary := deferredSystem(systemPrompt, def)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -256,7 +287,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.

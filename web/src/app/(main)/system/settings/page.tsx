@@ -2,9 +2,19 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CpuIcon,
+  EraserIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -14,9 +24,14 @@ import { Switch } from "@/components/ui/switch";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
+import { writeQueryData } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { Settings } from "@/lib/types";
 
+import { initialSystemSettingsPageState, systemSettingsPageReducer } from "./_state/system-settings-page.reducer";
 import { NoiseProfileCard } from "./noise-profile-card";
+import { SSRFVerificationCard } from "./ssrf-verification-card";
 
 // Renders a translated string, turning <b>…</b> and <code>…</code> spans into elements, so a sentence with emphasis stays one key.
 function rich(s: string): React.ReactNode[] {
@@ -30,143 +45,148 @@ function rich(s: string): React.ReactNode[] {
 }
 
 export default function SystemSettingsPage() {
-  const [trafficCapture, setTrafficCapture] = React.useState(false);
-  const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
-  const [webSearch, setWebSearch] = React.useState(false);
-  const [backend, setBackend] = React.useState("ddgs");
-  const [braveKeySet, setBraveKeySet] = React.useState(false);
-  const [braveKeyInput, setBraveKeyInput] = React.useState("");
-  const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
-  const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
-  const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
-  const [keenableKeySet, setKeenableKeySet] = React.useState(false);
-  const [keenableKeyInput, setKeenableKeyInput] = React.useState("");
-  const [savingKeenableKey, setSavingKeenableKey] = React.useState(false);
-  const [proxyInput, setProxyInput] = React.useState("");
-  const [savingProxy, setSavingProxy] = React.useState(false);
-  const [globalProxyInput, setGlobalProxyInput] = React.useState("");
-  const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
-  const [testing, setTesting] = React.useState(false);
-  const [loaded, setLoaded] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
-  const [savingKey, setSavingKey] = React.useState(false);
-  const [pyInterp, setPyInterp] = React.useState("");
-  const [workers, setWorkers] = React.useState("3");
-  const [savingWorkers, setSavingWorkers] = React.useState(false);
-  // Operation constraint injection scope (both on by default).
-  const [injectPlanner, setInjectPlanner] = React.useState(true);
-  const [injectWorker, setInjectWorker] = React.useState(true);
-  // Experimental: noa context compaction (off by default).
-  const [noaCompaction, setNoaCompaction] = React.useState(false);
+  const [state, dispatch] = React.useReducer(systemSettingsPageReducer, initialSystemSettingsPageState);
+  const {
+    switches,
+    webSearch: webSearchState,
+    apiKeys,
+    globalProxy: globalProxyInput,
+    runtime,
+    trafficRetention,
+  } = state;
+  const { trafficCapture, agentTrafficBinding, injectPlanner, injectWorker, noaCompaction } = switches;
+  const { enabled: webSearch, backend, proxy: proxyInput } = webSearchState;
+  const { set: braveKeySet, input: braveKeyInput } = apiKeys.brave;
+  const { set: tavilyKeySet, input: tavilyKeyInput } = apiKeys.tavily;
+  const { set: keenableKeySet, input: keenableKeyInput } = apiKeys.keenable;
+  const { pythonInterpreter: pyInterp, workers } = runtime;
   // Pure frontend preference: bypasses /api/settings, reads and writes localStorage directly.
   const sendMode = useChatSendMode();
 
-  const apply = React.useCallback((s: Settings) => {
-    setTrafficCapture(!!s.traffic_capture);
-    setAgentTrafficBinding(!!s.agent_traffic_binding);
-    setWebSearch(!!s.web_search_enabled);
-    setBackend(s.web_search_backend || "ddgs");
-    setBraveKeySet(!!s.brave_key_set);
-    setTavilyKeySet(!!s.tavily_key_set);
-    setKeenableKeySet(!!s.keenable_key_set);
-    setProxyInput(s.web_search_proxy ?? "");
-    setGlobalProxyInput(s.global_proxy ?? "");
-    setPyInterp(s.python_interpreter ?? "");
-    setWorkers(String(s.workers ?? 3));
-    setInjectPlanner(s.constraints_inject_planner !== false);
-    setInjectWorker(s.constraints_inject_worker !== false);
-    setNoaCompaction(!!s.noa_compaction);
-  }, []);
+  const queryClient = useQueryClient();
+  const settingsQuery = useQuery({ queryKey: queryKeys.settings(), queryFn: api.settings });
+  const loaded = useReadState(queryKeys.settings()).seen;
+  const reseed = React.useRef(true);
+  React.useEffect(() => {
+    const s = settingsQuery.data;
+    if (!loaded || !s || !reseed.current) return;
+    reseed.current = false;
+    dispatch({ type: "settingsLoaded", settings: s });
+  }, [loaded, settingsQuery.data]);
 
+  const apply = (s: Settings) => {
+    reseed.current = false;
+    dispatch({ type: "settingsLoaded", settings: s });
+    void writeQueryData(queryClient, queryKeys.settings(), s);
+  };
+  const saveFailed = (e: Error) => toast.error(t("Save failed: {error}", { error: e.message }));
+
+  const workersSave = useMutation({
+    mutationFn: (n: number) => api.setSettings({ workers: n }),
+    onSuccess: (s) => {
+      apply(s);
+      toast.success(t("Saved the concurrent worker agent count (applies to tasks started afterwards)"));
+    },
+    onError: saveFailed,
+  });
   const saveWorkers = () => {
     const n = Number(workers);
     if (!Number.isInteger(n) || n <= 0) {
       toast.error(t("Concurrency must be an integer greater than 0"));
       return;
     }
-    setSavingWorkers(true);
-    api
-      .setSettings({ workers: n })
-      .then((s) => {
-        apply(s);
-        toast.success(t("Saved the concurrent worker agent count (applies to tasks started afterwards)"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingWorkers(false));
+    workersSave.mutate(n);
   };
 
-  const savePython = () => {
-    setSaving(true);
-    api
-      .setSettings({ python_interpreter: pyInterp.trim() })
-      .then((s) => {
-        apply(s);
-        toast.success(t("Saved Python interpreter config"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSaving(false));
-  };
-  const detectPython = () => {
-    setSaving(true);
-    api
-      .detectPython()
-      .then((r) => setPyInterp(r.python_interpreter))
-      .catch(() => undefined)
-      .finally(() => setSaving(false));
+  const pythonSave = useMutation({
+    mutationFn: () => api.setSettings({ python_interpreter: pyInterp.trim() }),
+    onSuccess: (s) => {
+      apply(s);
+      toast.success(t("Saved Python interpreter config"));
+    },
+    onError: saveFailed,
+  });
+  const retentionSave = useMutation({
+    mutationFn: (days: number) => api.setSettings({ traffic_retention_days: days }),
+    onSuccess: (s, days) => {
+      apply(s);
+      dispatch({ type: "retentionSaved", days: s.traffic_retention_days ?? 0 });
+      toast.success(
+        days === 0
+          ? t("Traffic retention disabled; recorded traffic is kept forever")
+          : t("Traffic older than {days} days will be deleted", { days }),
+      );
+    },
+    onError: saveFailed,
+  });
+  const savingRetention = retentionSave.isPending;
+  const saveRetention = () => {
+    const raw = trafficRetention.trim();
+    const days = Number(raw);
+    if (!raw || !Number.isInteger(days) || days < 0) {
+      toast.error(t("Retention must be a whole number of days (0 keeps traffic forever)"));
+      return;
+    }
+    retentionSave.mutate(days);
   };
 
-  React.useEffect(() => {
-    api
-      .settings()
-      .then(apply)
-      .catch(() => undefined)
-      .finally(() => setLoaded(true));
-  }, [apply]);
+  const prune = useMutation({
+    mutationFn: api.trafficPrune,
+    onSuccess: (r) =>
+      toast.success(t("Deleted {count} traffic records older than the retention window", { count: r.deleted })),
+    onError: (e) => toast.error(t("Prune failed: {error}", { error: e.message })),
+  });
+  const pruning = prune.isPending;
 
+  const pythonDetect = useMutation({
+    mutationFn: api.detectPython,
+    onSuccess: (r) => dispatch({ type: "runtimeChanged", patch: { pythonInterpreter: r.python_interpreter } }),
+  });
+
+  const trafficSave = useMutation({
+    mutationFn: (v: boolean) => api.setSettings({ traffic_capture: v }),
+    onSuccess: apply,
+    onError: (_, v) => dispatch({ type: "switchChanged", key: "trafficCapture", value: !v }), // revert on failure
+  });
   const toggleTraffic = (v: boolean) => {
-    setTrafficCapture(v); // optimistic
-    setSaving(true);
-    api
-      .setSettings({ traffic_capture: v })
-      .then(apply)
-      .catch(() => setTrafficCapture(!v)) // revert on failure
-      .finally(() => setSaving(false));
+    dispatch({ type: "switchChanged", key: "trafficCapture", value: v }); // optimistic
+    trafficSave.mutate(v);
   };
 
   const toggleInjectPlanner = (v: boolean) => {
-    setInjectPlanner(v); // optimistic
+    dispatch({ type: "switchChanged", key: "injectPlanner", value: v }); // optimistic
     api
       .setSettings({ constraints_inject_planner: v })
       .then(apply)
-      .catch(() => setInjectPlanner(!v)); // revert on failure
+      .catch(() => dispatch({ type: "switchChanged", key: "injectPlanner", value: !v })); // revert on failure
   };
 
+  const bindingSave = useMutation({
+    mutationFn: (v: boolean) => api.setSettings({ agent_traffic_binding: v }),
+    onSuccess: (s, v) => {
+      apply(s);
+      toast.success(v ? t("Enabled automatic agent traffic binding") : t("Disabled automatic agent traffic binding"));
+    },
+    onError: (e, v) => {
+      dispatch({ type: "switchChanged", key: "agentTrafficBinding", value: !v });
+      saveFailed(e);
+    },
+  });
   const toggleAgentTrafficBinding = (v: boolean) => {
-    setAgentTrafficBinding(v);
-    setSaving(true);
-    api
-      .setSettings({ agent_traffic_binding: v })
-      .then((s) => {
-        apply(s);
-        toast.success(v ? t("Enabled automatic agent traffic binding") : t("Disabled automatic agent traffic binding"));
-      })
-      .catch((e) => {
-        setAgentTrafficBinding(!v);
-        toast.error(t("Save failed: {error}", { error: (e as Error).message }));
-      })
-      .finally(() => setSaving(false));
+    dispatch({ type: "switchChanged", key: "agentTrafficBinding", value: v });
+    bindingSave.mutate(v);
   };
 
   const toggleInjectWorker = (v: boolean) => {
-    setInjectWorker(v); // optimistic
+    dispatch({ type: "switchChanged", key: "injectWorker", value: v }); // optimistic
     api
       .setSettings({ constraints_inject_worker: v })
       .then(apply)
-      .catch(() => setInjectWorker(!v)); // revert on failure
+      .catch(() => dispatch({ type: "switchChanged", key: "injectWorker", value: !v })); // revert on failure
   };
 
   const toggleNoaCompaction = (v: boolean) => {
-    setNoaCompaction(v); // optimistic
+    dispatch({ type: "switchChanged", key: "noaCompaction", value: v }); // optimistic
     api
       .setSettings({ noa_compaction: v })
       .then((s) => {
@@ -178,113 +198,133 @@ export default function SystemSettingsPage() {
         );
       })
       .catch((e) => {
-        setNoaCompaction(!v); // revert on failure
-        toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+        dispatch({ type: "switchChanged", key: "noaCompaction", value: !v }); // revert on failure
+        saveFailed(e as Error);
       });
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
-  const saveWebSearch = (patch: Partial<Settings>) => {
-    setSaving(true);
-    api
-      .setSettings(patch)
-      .then((s) => {
-        apply(s);
-        toast.success(t("Saved web search config"));
-      })
-      .catch((e) => {
-        toast.error(t("Save failed: {error}", { error: (e as Error).message }));
-        api
-          .settings()
-          .then(apply)
-          .catch(() => undefined);
-      })
-      .finally(() => setSaving(false));
-  };
+  const webSearchSave = useMutation({
+    mutationFn: api.setSettings,
+    onSuccess: (s) => {
+      apply(s);
+      toast.success(t("Saved web search config"));
+    },
+    onError: async (e) => {
+      saveFailed(e);
+      await queryClient.cancelQueries({ queryKey: queryKeys.settings(), exact: true });
+      const s = await queryClient
+        .fetchQuery({ queryKey: queryKeys.settings(), queryFn: api.settings, staleTime: 0 })
+        .catch(() => null);
+      if (s) {
+        dispatch({
+          type: "webSearchChanged",
+          patch: { enabled: !!s.web_search_enabled, backend: s.web_search_backend || "ddgs" },
+        });
+      }
+    },
+  });
 
-  const saveBraveKey = () => {
-    setSavingKey(true);
-    api
-      .setSettings({ brave_search_api_key: braveKeyInput })
-      .then((s) => {
-        apply(s);
-        setBraveKeyInput("");
-        toast.success(t("Saved Brave API Key"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingKey(false));
-  };
+  const braveKeySave = useMutation({
+    mutationFn: () => api.setSettings({ brave_search_api_key: braveKeyInput }),
+    onSuccess: (s) => {
+      apply(s);
+      dispatch({ type: "apiKeySaved", provider: "brave", settings: s });
+      toast.success(t("Saved Brave API Key"));
+    },
+    onError: saveFailed,
+  });
 
-  const saveTavilyKey = () => {
-    setSavingTavilyKey(true);
-    api
-      .setSettings({ tavily_search_api_key: tavilyKeyInput })
-      .then((s) => {
-        apply(s);
-        setTavilyKeyInput("");
-        toast.success(t("Saved Tavily API Key"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingTavilyKey(false));
-  };
+  const tavilyKeySave = useMutation({
+    mutationFn: () => api.setSettings({ tavily_search_api_key: tavilyKeyInput }),
+    onSuccess: (s) => {
+      apply(s);
+      dispatch({ type: "apiKeySaved", provider: "tavily", settings: s });
+      toast.success(t("Saved Tavily API Key"));
+    },
+    onError: saveFailed,
+  });
 
-  const saveKeenableKey = () => {
-    setSavingKeenableKey(true);
-    api
-      .setSettings({ keenable_search_api_key: keenableKeyInput })
-      .then((s) => {
-        apply(s);
-        setKeenableKeyInput("");
-        toast.success(t("Saved Keenable API Key"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingKeenableKey(false));
-  };
+  const keenableKeySave = useMutation({
+    mutationFn: () => api.setSettings({ keenable_search_api_key: keenableKeyInput }),
+    onSuccess: (s) => {
+      apply(s);
+      dispatch({ type: "apiKeySaved", provider: "keenable", settings: s });
+      toast.success(t("Saved Keenable API Key"));
+    },
+    onError: saveFailed,
+  });
 
-  const saveProxy = () => {
-    setSavingProxy(true);
-    api
-      .setSettings({ web_search_proxy: proxyInput.trim() })
-      .then((s) => {
-        apply(s);
-        toast.success(proxyInput.trim() ? t("Saved egress proxy") : t("Cleared egress proxy (direct connection)"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingProxy(false));
-  };
+  const proxySave = useMutation({
+    mutationFn: () => api.setSettings({ web_search_proxy: proxyInput.trim() }),
+    onSuccess: (s) => {
+      apply(s);
+      toast.success(s.web_search_proxy ? t("Saved egress proxy") : t("Cleared egress proxy (direct connection)"));
+    },
+    onError: saveFailed,
+  });
 
-  const saveGlobalProxy = () => {
-    setSavingGlobalProxy(true);
-    api
-      .setSettings({ global_proxy: globalProxyInput.trim() })
-      .then((s) => {
-        apply(s);
-        toast.success(globalProxyInput.trim() ? t("Saved global proxy") : t("Cleared global proxy (direct connection)"));
-      })
-      .catch((e) => toast.error(t("Save failed: {error}", { error: (e as Error).message })))
-      .finally(() => setSavingGlobalProxy(false));
-  };
+  const globalProxySave = useMutation({
+    mutationFn: () => api.setSettings({ global_proxy: globalProxyInput.trim() }),
+    onSuccess: (s) => {
+      apply(s);
+      toast.success(s.global_proxy ? t("Saved global proxy") : t("Cleared global proxy (direct connection)"));
+    },
+    onError: saveFailed,
+  });
+
+  // Test the proxy currently in the field (the masked placeholder means the saved one). Saves nothing.
+  const globalProxyTest = useMutation({
+    mutationFn: () => api.testGlobalProxy(globalProxyInput.trim()),
+    onSuccess: (r) => {
+      if (!r.ok) toast.error(t("Proxy test failed: {error}", { error: r.error || t("unknown error") }));
+      else if (r.ip)
+        toast.success(
+          t("Proxy test succeeded · {latency} ms · egress IP {ip}", { latency: r.latency_ms ?? 0, ip: r.ip }),
+        );
+      else toast.success(t("Proxy test succeeded · {latency} ms", { latency: r.latency_ms ?? 0 }));
+    },
+    onError: (e) => toast.error(t("Proxy test failed: {error}", { error: e.message })),
+  });
 
   // Run a real "test" search ("test") against the CURRENT form values (backend +
   // proxy + entered key), falling back to saved values server-side. Toasts result.
-  const runTest = () => {
-    setTesting(true);
-    api
-      .testWebSearch({
+  const searchTest = useMutation({
+    mutationFn: () =>
+      api.testWebSearch({
         web_search_backend: backend,
         web_search_proxy: proxyInput.trim(),
         brave_search_api_key: braveKeyInput,
         tavily_search_api_key: tavilyKeyInput,
         keenable_search_api_key: keenableKeyInput,
-      })
-      .then((r) => {
-        if (r.ok)
-          toast.success(t("Search test succeeded · {backend} returned {count} results", { backend: r.backend ?? "", count: r.count ?? 0 }));
-        else toast.error(t("Search test failed: {error}", { error: r.error || t("unknown error") }));
-      })
-      .catch((e) => toast.error(t("Search test failed: {error}", { error: (e as Error).message })))
-      .finally(() => setTesting(false));
-  };
+      }),
+    onSuccess: (r) => {
+      if (r.ok)
+        toast.success(
+          t("Search test succeeded · {backend} returned {count} results", {
+            backend: r.backend ?? "",
+            count: r.count ?? 0,
+          }),
+        );
+      else toast.error(t("Search test failed: {error}", { error: r.error || t("unknown error") }));
+    },
+    onError: (e) => toast.error(t("Search test failed: {error}", { error: e.message })),
+  });
+
+  const saving =
+    pythonSave.isPending ||
+    pythonDetect.isPending ||
+    trafficSave.isPending ||
+    bindingSave.isPending ||
+    webSearchSave.isPending;
+  const savingKey = braveKeySave.isPending;
+  const savingTavilyKey = tavilyKeySave.isPending;
+  const savingKeenableKey = keenableKeySave.isPending;
+  const savingProxy = proxySave.isPending;
+  const savingGlobalProxy = globalProxySave.isPending;
+  const savingWorkers = workersSave.isPending;
+  const testing = searchTest.isPending;
+  const testingGlobalProxy = globalProxyTest.isPending;
 
   // brave-free selected but no key stored and none being entered → tool stays off.
   const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
@@ -295,6 +335,9 @@ export default function SystemSettingsPage() {
         <h1 className="text-xl font-semibold tracking-tight">{t("System settings")}</h1>
         <p className="text-muted-foreground text-sm">{t("Global runtime switches")}</p>
       </div>
+      {!loaded && settingsQuery.isError && (
+        <ReadErrorNotice error={settingsQuery.error} onRetry={() => void settingsQuery.refetch()} />
+      )}
 
       {/* Multi-column instead of grid: the web search card is several times taller than the others and
           its height varies with the selected backend (brave/tavily key inputs are conditional). A grid
@@ -323,7 +366,9 @@ export default function SystemSettingsPage() {
           <CardContent className="space-y-2.5">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-                {trafficCapture ? t("On · recording traffic and injecting proxy") : t("Off · no recording, no proxy injection")}
+                {trafficCapture
+                  ? t("On · recording traffic and injecting proxy")
+                  : t("Off · no recording, no proxy injection")}
               </Label>
               <Switch
                 id="traffic-capture"
@@ -334,13 +379,57 @@ export default function SystemSettingsPage() {
             </div>
             {loaded && !trafficCapture && (
               <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
-                {t("Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.")}
+                {t(
+                  "Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.",
+                )}
               </p>
             )}
           </CardContent>
         </Card>
 
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <EraserIcon className="size-4" />
+              {t("Traffic retention")}
+            </CardTitle>
+            <CardDescription>
+              {t(
+                "Delete recorded HTTP traffic older than the retention window to bound disk growth. Findings keep their bound evidence copies. 0 keeps traffic forever.",
+              )}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-end gap-2">
+              <div className="flex flex-1 flex-col gap-1.5">
+                <Label htmlFor="traffic-retention" className="text-sm font-normal text-muted-foreground">
+                  {t("Retention (days)")}
+                </Label>
+                <Input
+                  id="traffic-retention"
+                  type="number"
+                  min={0}
+                  value={trafficRetention}
+                  disabled={!loaded || savingRetention || pruning}
+                  onChange={(e) => dispatch({ type: "retentionChanged", value: e.target.value })}
+                />
+              </div>
+              <Button variant="outline" disabled={!loaded || savingRetention || pruning} onClick={saveRetention}>
+                {savingRetention ? t("Saving…") : t("Save")}
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">{t("Prune now uses the saved retention window.")}</span>
+              <Button variant="outline" disabled={!loaded || savingRetention || pruning} onClick={() => prune.mutate()}>
+                {pruning ? t("Pruning…") : t("Prune now")}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
         <NoiseProfileCard />
+        <DNSLogCard />
+        <SSRFVerificationCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
@@ -411,9 +500,17 @@ export default function SystemSettingsPage() {
                 placeholder={t("socks5://user:pass@host:1080 or http://host:port (empty = direct)")}
                 value={globalProxyInput}
                 disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => setGlobalProxyInput(e.target.value)}
+                onChange={(e) => dispatch({ type: "globalProxyChanged", value: e.target.value })}
               />
-              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => globalProxyTest.mutate()}
+                disabled={!loaded || testingGlobalProxy || !globalProxyInput.trim()}
+              >
+                {testingGlobalProxy ? t("Testing…") : t("Test connection")}
+              </Button>
+              <Button type="button" onClick={() => globalProxySave.mutate()} disabled={!loaded || savingGlobalProxy}>
                 {t("Save")}
               </Button>
             </div>
@@ -534,8 +631,8 @@ export default function SystemSettingsPage() {
                 checked={webSearch}
                 disabled={!loaded || saving}
                 onCheckedChange={(v) => {
-                  setWebSearch(v); // optimistic
-                  saveWebSearch({ web_search_enabled: v });
+                  dispatch({ type: "webSearchChanged", patch: { enabled: v } }); // optimistic
+                  webSearchSave.mutate({ web_search_enabled: v });
                 }}
               />
             </div>
@@ -547,8 +644,8 @@ export default function SystemSettingsPage() {
                   value={backend}
                   disabled={!loaded || saving}
                   onValueChange={(v) => {
-                    setBackend(v); // optimistic
-                    saveWebSearch({ web_search_backend: v });
+                    dispatch({ type: "webSearchChanged", patch: { backend: v } }); // optimistic
+                    webSearchSave.mutate({ web_search_backend: v });
                   }}
                 >
                   <SelectTrigger className="w-48 shrink-0">
@@ -604,11 +701,11 @@ export default function SystemSettingsPage() {
                     placeholder={braveKeySet ? t("Configured (leave empty to keep)") : t("Enter Brave API Key")}
                     value={braveKeyInput}
                     disabled={!loaded || savingKey}
-                    onChange={(e) => setBraveKeyInput(e.target.value)}
+                    onChange={(e) => dispatch({ type: "apiKeyInputChanged", provider: "brave", input: e.target.value })}
                   />
                   <Button
                     type="button"
-                    onClick={saveBraveKey}
+                    onClick={() => braveKeySave.mutate()}
                     disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
                   >
                     {t("Save")}
@@ -616,7 +713,9 @@ export default function SystemSettingsPage() {
                 </div>
                 {braveNeedsKey && (
                   <p className="text-xs text-amber-500">
-                    {t("Brave is selected but no key is configured — the search tool stays disabled until you save one.")}
+                    {t(
+                      "Brave is selected but no key is configured — the search tool stays disabled until you save one.",
+                    )}
                   </p>
                 )}
                 <p className="text-muted-foreground text-xs">
@@ -636,14 +735,18 @@ export default function SystemSettingsPage() {
                     id="tavily-key"
                     type="password"
                     autoComplete="off"
-                    placeholder={tavilyKeySet ? t("Configured (leave empty to keep)") : t("Enter Tavily API Key (tvly-…)")}
+                    placeholder={
+                      tavilyKeySet ? t("Configured (leave empty to keep)") : t("Enter Tavily API Key (tvly-…)")
+                    }
                     value={tavilyKeyInput}
                     disabled={!loaded || savingTavilyKey}
-                    onChange={(e) => setTavilyKeyInput(e.target.value)}
+                    onChange={(e) =>
+                      dispatch({ type: "apiKeyInputChanged", provider: "tavily", input: e.target.value })
+                    }
                   />
                   <Button
                     type="button"
-                    onClick={saveTavilyKey}
+                    onClick={() => tavilyKeySave.mutate()}
                     disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
                   >
                     {t("Save")}
@@ -651,10 +754,14 @@ export default function SystemSettingsPage() {
                 </div>
                 {webSearch && backend === "tavily" && !tavilyKeySet && (
                   <p className="text-xs text-amber-500">
-                    {t("Tavily is selected but no key is configured — the search tool stays disabled until you save one.")}
+                    {t(
+                      "Tavily is selected but no key is configured — the search tool stays disabled until you save one.",
+                    )}
                   </p>
                 )}
-                <p className="text-muted-foreground text-xs">{t("Register and get an API key at https://tavily.com.")}</p>
+                <p className="text-muted-foreground text-xs">
+                  {t("Register and get an API key at https://tavily.com.")}
+                </p>
               </div>
             )}
 
@@ -676,11 +783,13 @@ export default function SystemSettingsPage() {
                     }
                     value={keenableKeyInput}
                     disabled={!loaded || savingKeenableKey}
-                    onChange={(e) => setKeenableKeyInput(e.target.value)}
+                    onChange={(e) =>
+                      dispatch({ type: "apiKeyInputChanged", provider: "keenable", input: e.target.value })
+                    }
                   />
                   <Button
                     type="button"
-                    onClick={saveKeenableKey}
+                    onClick={() => keenableKeySave.mutate()}
                     disabled={!loaded || savingKeenableKey || keenableKeyInput.trim() === ""}
                   >
                     {t("Save")}
@@ -708,9 +817,9 @@ export default function SystemSettingsPage() {
                     placeholder={t("http://host:port or socks5://host:port (empty = direct)")}
                     value={proxyInput}
                     disabled={!loaded || savingProxy}
-                    onChange={(e) => setProxyInput(e.target.value)}
+                    onChange={(e) => dispatch({ type: "webSearchChanged", patch: { proxy: e.target.value } })}
                   />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
+                  <Button type="button" onClick={() => proxySave.mutate()} disabled={!loaded || savingProxy}>
                     {t("Save")}
                   </Button>
                 </div>
@@ -730,7 +839,7 @@ export default function SystemSettingsPage() {
                 <Button
                   type="button"
                   variant="outline"
-                  onClick={runTest}
+                  onClick={() => searchTest.mutate()}
                   disabled={!loaded || testing}
                   className="shrink-0"
                 >
@@ -762,12 +871,12 @@ export default function SystemSettingsPage() {
                 placeholder={t("/usr/bin/python3 (empty = auto-detect)")}
                 value={pyInterp}
                 disabled={!loaded || saving}
-                onChange={(e) => setPyInterp(e.target.value)}
+                onChange={(e) => dispatch({ type: "runtimeChanged", patch: { pythonInterpreter: e.target.value } })}
               />
-              <Button variant="outline" onClick={detectPython} disabled={!loaded || saving}>
+              <Button variant="outline" onClick={() => pythonDetect.mutate()} disabled={!loaded || saving}>
                 {t("Re-detect")}
               </Button>
-              <Button onClick={savePython} disabled={!loaded || saving}>
+              <Button onClick={() => pythonSave.mutate()} disabled={!loaded || saving}>
                 {t("Save")}
               </Button>
             </div>
@@ -797,7 +906,7 @@ export default function SystemSettingsPage() {
                 placeholder="3"
                 value={workers}
                 disabled={!loaded || savingWorkers}
-                onChange={(e) => setWorkers(e.target.value)}
+                onChange={(e) => dispatch({ type: "runtimeChanged", patch: { workers: e.target.value } })}
               />
               <Button onClick={saveWorkers} disabled={!loaded || savingWorkers}>
                 {t("Save")}
@@ -844,5 +953,119 @@ export default function SystemSettingsPage() {
         </Card>
       </div>
     </div>
+  );
+}
+
+function DNSLogCard() {
+  const [saved, setSaved] = React.useState<Awaited<ReturnType<typeof api.dnslogSettings>> | null>(null);
+  const [form, setForm] = React.useState({ enabled: false, server: "", domain: "" });
+  const [token, setToken] = React.useState<string | undefined>();
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const apply = React.useCallback((value: Awaited<ReturnType<typeof api.dnslogSettings>>) => {
+    setSaved(value);
+    setForm({ enabled: value.enabled, server: value.server, domain: value.domain });
+    setToken(undefined);
+    setError("");
+  }, []);
+  const load = React.useCallback(() => {
+    setBusy(true);
+    api
+      .dnslogSettings()
+      .then(apply)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  }, [apply]);
+  React.useEffect(load, [load]);
+  const dirty =
+    !saved ||
+    token !== undefined ||
+    form.enabled !== saved.enabled ||
+    form.server !== saved.server ||
+    form.domain !== saved.domain;
+  const save = async () => {
+    setBusy(true);
+    try {
+      apply(await api.setDNSLogSettings({ ...form, token }));
+      toast.success(t("Saved"));
+    } catch (e) {
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const test = async () => {
+    setBusy(true);
+    try {
+      await api.testDNSLog();
+      toast.success(t("Success"));
+    } catch (e) {
+      toast.error(t("Operation failed: {error}", { error: (e as Error).message }));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card className="mb-4 break-inside-avoid md:mb-6" data-testid="dnslog-settings">
+      <CardHeader>
+        <CardTitle>DNSLog (Interactsh)</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4">
+        {error && <p role="alert">{error}</p>}
+        {!saved && (
+          <Button variant="outline" disabled={busy} onClick={load}>
+            {busy ? t("Loading…") : t("Reload")}
+          </Button>
+        )}
+        <div className="flex items-center justify-between">
+          <Label htmlFor="dnslog-enabled">{t("Enable")}</Label>
+          <Switch
+            id="dnslog-enabled"
+            checked={form.enabled}
+            disabled={!saved || busy}
+            onCheckedChange={(enabled) => setForm({ ...form, enabled })}
+          />
+        </div>
+        <Label htmlFor="dnslog-server">{t("URL")}</Label>
+        <Input
+          id="dnslog-server"
+          value={form.server}
+          placeholder="https://dnslog.example.com"
+          disabled={!saved || busy}
+          onChange={(e) => setForm({ ...form, server: e.target.value })}
+        />
+        <Label htmlFor="dnslog-domain">{t("Domain")}</Label>
+        <Input
+          id="dnslog-domain"
+          value={form.domain}
+          placeholder="callbacks.example.com"
+          disabled={!saved || busy}
+          onChange={(e) => setForm({ ...form, domain: e.target.value })}
+        />
+        <Label htmlFor="dnslog-token">{t("Token")}</Label>
+        <div className="flex gap-2">
+          <Input
+            id="dnslog-token"
+            type="password"
+            autoComplete="new-password"
+            value={token ?? ""}
+            placeholder={token === undefined && saved?.token_set ? t("Configured") : ""}
+            disabled={!saved || busy}
+            onChange={(e) => setToken(e.target.value)}
+          />
+          <Button variant="outline" disabled={!saved || busy} onClick={() => setToken("")}>
+            {t("Clear")}
+          </Button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button disabled={!saved || busy || !dirty} onClick={() => void save()}>
+            {t("Save")}
+          </Button>
+          <Button variant="outline" disabled={!saved?.enabled || busy || dirty} onClick={() => void test()}>
+            {t("Test connection")}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

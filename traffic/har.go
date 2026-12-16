@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -323,7 +324,7 @@ func parseHAREntry(entry HAREntry) (parsedHARExchange, error) {
 	u.User = nil
 
 	method := strings.ToUpper(strings.TrimSpace(entry.Request.Method))
-	if method == "" || !validHeaderName(method) {
+	if method == "" || !httpguts.ValidHeaderFieldName(method) {
 		return parsedHARExchange{}, fmt.Errorf("invalid request method %q", entry.Request.Method)
 	}
 	if entry.Response.Status < 0 || entry.Response.Status > 999 {
@@ -488,7 +489,7 @@ func formatHARHeaders(headers []HARHeader, checkHeader string) (formatted string
 		if strings.HasPrefix(name, ":") {
 			continue
 		}
-		if !validHeaderName(name) {
+		if !httpguts.ValidHeaderFieldName(name) {
 			return "", "", false, fmt.Errorf("invalid header name %q", h.Name)
 		}
 		if strings.ContainsAny(h.Value, "\r\n\x00") {
@@ -885,11 +886,11 @@ FROM exchange_bodies WHERE id=?`, id).Scan(&reqHead, &reqBody, &reqBlob, &respHe
 }
 
 func splitLegacyHTTP(raw []byte) (string, []byte) {
-	if idx := bytes.Index(raw, []byte("\r\n\r\n")); idx >= 0 {
-		return string(raw[:idx]), raw[idx+4:]
+	if before, after, ok := bytes.Cut(raw, []byte("\r\n\r\n")); ok {
+		return string(before), after
 	}
-	if idx := bytes.Index(raw, []byte("\n\n")); idx >= 0 {
-		return string(raw[:idx]), raw[idx+2:]
+	if before, after, ok := bytes.Cut(raw, []byte("\n\n")); ok {
+		return string(before), after
 	}
 	return string(raw), nil
 }
@@ -947,7 +948,7 @@ func appendParsedHeaders(dst []HARHeader, lines []string) []HARHeader {
 			continue
 		}
 		name := strings.TrimSpace(line[:colon])
-		if name == "" || !validHeaderName(name) {
+		if name == "" || !httpguts.ValidHeaderFieldName(name) {
 			continue
 		}
 		val := strings.TrimSpace(line[colon+1:])

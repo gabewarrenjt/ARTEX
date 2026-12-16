@@ -166,6 +166,13 @@ func TestDecomposeGoalsValidStructuredToolCallAccepted(t *testing.T) {
 	if prov.calls() != 2 {
 		t.Fatalf("expected 2 turns with no retry, got %d", prov.calls())
 	}
+	// A multi-turn session: the static system prompt (with the tools before it)
+	// must carry a cache breakpoint, or every turn resends it uncached.
+	for i, req := range prov.reqs {
+		if req.DynamicBoundary < 1 {
+			t.Fatalf("request %d: DynamicBoundary=%d, want the system prompt cached", i, req.DynamicBoundary)
+		}
+	}
 }
 
 func TestDecomposeGoalsRejectsEmptyTaskGoalAndEmptyToolArgs(t *testing.T) {
@@ -254,6 +261,10 @@ func TestPlannerRefusesEmptyContextAndOverviewOmitsEmptyFields(t *testing.T) {
 	goals, _ := overview["goals"].([]map[string]any)
 	if len(goals) != 1 || goals[0]["text"] != "Audit /admin" {
 		t.Fatalf("expected 1 non-empty goal in overview, got %+v", overview["goals"])
+	}
+	// Existing executable work makes this a valid no-dispatch planning round.
+	if _, err := ts.AddIntent(map[string]any{"summary": "Audit the fixture admin endpoint"}, 0, nil, "fixture"); err != nil {
+		t.Fatal(err)
 	}
 	// With a valid goal node present, Planner.Plan proceeds even if the explicit
 	// goal arg was empty.

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"regexp"
 	"strconv"
@@ -81,10 +82,42 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
+// Advisor is asked about a tool call once every check of the guard has let it
+// through, and may hold it back: message is then what the agent reads in place
+// of the tool result. It cannot let through a call the guard blocked. It is
+// not asked about a call that a rule, the judge or a person decided, so an
+// approval is never spent on a call that does not run.
+type Advisor func(ctx context.Context, toolName string, input []byte) (message string, hold bool)
+
+type advisorKey struct{}
+
+// WithAdvisor returns a context whose tool calls are put to a after the
+// guard's checks. A nil advisor leaves ctx as it is.
+func WithAdvisor(ctx context.Context, a Advisor) context.Context {
+	if a == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, advisorKey{}, a)
+}
+
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	intercept.TouchStatefulHeartbeat(ctx)
 	cmd := toolAuditCommand(ev)
-	res := g.applyIntercept(ctx, ev, cmd)
+	var decided bool
+	res := g.applyIntercept(ctx, ev, cmd, &decided)
+	if res.Decision != "block" {
+		if err := intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", ""); err != nil {
+			res = g.block(ev.ToolName, systemBlockMessage(err.Error()), cmd)
+		}
+	}
+	if res.Decision != "block" && !decided {
+		// Last: the advisor only ever sees a call that would run.
+		if advise, ok := ctx.Value(advisorKey{}).(Advisor); ok {
+			if msg, hold := advise(ctx, ev.ToolName, ev.Input); hold {
+				res = g.block(ev.ToolName, msg, cmd)
+			}
+		}
+	}
 	if g.targetOnly {
 		// Not recorded on a pass: the audit ring is for the gated worker and chat
 		// calls. A block still writes through block().
@@ -111,10 +144,14 @@ func toolAuditCommand(ev hook.Event) string {
 		return in.Command
 	case "shell_send":
 		var in struct {
-			Text string `json:"text"`
+			Text  string `json:"text"`
+			Paste string `json:"paste"`
 		}
 		_ = json.Unmarshal(ev.Input, &in)
-		return in.Text
+		if in.Text != "" {
+			return in.Text
+		}
+		return in.Paste
 	}
 	return ""
 }
@@ -148,7 +185,14 @@ func (g *Guard) gateScope(ctx context.Context) (intercept.TargetScope, bool) {
 // is on: a deny blocks first, before any target request exists; an allow by a
 // rule or by the judge does not satisfy the gate; an ask and an unpinned target
 // share one approval request.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) hook.Result {
+//
+// An ExecuteExtraTool call is decided on the tool it dispatches as well: the
+// hook never sees that tool's name, so the rules are evaluated on the inner
+// name and input, and the stricter of the wrapper and inner decisions applies.
+//
+// decided is set when the call that passes was decided by a rule, the judge or
+// a person (an allow, an answered ask, an approved target request).
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string, decided *bool) hook.Result {
 	if g.targetOnly && g.interceptor != nil {
 		// The planner and the main agent run Bash too (#124, F11): the built-in
 		// deny rules apply to them, before the target gate. User rules and the
@@ -160,30 +204,53 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		}
 	}
 	scope, gated := g.gateScope(ctx)
+	// The hook sees ExecuteExtraTool for every deferred custom tool and every MCP
+	// tool; the inner name is what actually runs. The rules and the persistence
+	// approval must decide on that real call. The wrapper's entry in the tool
+	// scope covers everything it dispatches, so a rule keyed on the inner name
+	// applies even when the inner name is not listed separately.
+	innerTool, innerInput, wrapped := intercept.UnwrapExtraTool(ev.ToolName, ev.Input)
 	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsToolEnabled(ev.ToolName)
+	innerRules := !g.targetOnly && g.interceptor != nil && wrapped &&
+		(g.interceptor.IsToolEnabled(ev.ToolName) || g.interceptor.IsToolEnabled(innerTool))
 	// Persistence tools (custom tools, MCP servers, skills) always meet their built-in
 	// approval, in the target-only guard too; see intercept.MatchPersistence.
 	persist := g.interceptor != nil && intercept.IsPersistenceTool(ev.ToolName)
-	if !rules && !gated && !persist {
+	innerPersist := g.interceptor != nil && wrapped && intercept.IsPersistenceTool(innerTool)
+	if !rules && !innerRules && !gated && !persist && !innerPersist {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	var dec intercept.Decision
-	matched := false
-	if persist {
-		dec, matched = g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
+	// The inner call is considered first; the wrapper's own rules follow. The
+	// stricter decision of the two wins, so a wrapper rule can never relax the
+	// decision on the tool it runs.
+	var d ruleDecision
+	if innerPersist {
+		dec, ok := g.interceptor.MatchPersistence(innerTool, innerInput)
+		d.consider(dec, innerTool, innerInput, ok)
 	}
-	if !matched && rules {
-		dec, matched = g.interceptor.Match(ev.ToolName, ev.Input)
-		if !matched {
+	if innerRules {
+		dec, ok := g.interceptor.Match(innerTool, innerInput)
+		d.consider(dec, innerTool, innerInput, ok)
+	}
+	if persist {
+		dec, ok := g.interceptor.MatchPersistence(ev.ToolName, ev.Input)
+		d.consider(dec, ev.ToolName, ev.Input, ok)
+	}
+	if rules {
+		if dec, ok := g.interceptor.Match(ev.ToolName, ev.Input); ok {
+			d.consider(dec, ev.ToolName, ev.Input, true)
+		} else if !d.ok {
 			// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 			// or unwired, keep current behavior and allow.
-			dec, _ = g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+			dec, _ := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+			d.consider(dec, ev.ToolName, ev.Input, true)
 		}
 	}
+	dec := d.dec
 	if dec.Action == "deny" {
 		// Note: a deny hit does not block for approval; it directly logs a denied entry (visible on the history / task interception pages).
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "denied")
 		return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
 	}
 	var unpinned []intercept.TargetRequest
@@ -193,11 +260,12 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 			return g.block(ev.ToolName, TargetBlockMessage(res), cmd)
 		}
 	}
+	*decided = dec.Action != "" || len(unpinned) > 0
 	var ask *intercept.Decision
 	switch dec.Action {
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, d.tool, d.input, "allowed")
 	case "ask":
 		// If the worker context is already cancelled (task stopped / killed), block
 		// immediately without creating a pending record — avoids orphaned DB entries
@@ -219,14 +287,49 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 	}
 	if ask != nil {
 		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
+		if !g.interceptor.HandleAsk(ctx, convID, dec, d.tool, d.input) {
 			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user rejected or approval timed out)"), cmd)
 		}
 	}
-	if err := intercept.CheckStatefulTool(ctx, ev.ToolName, ev.Input, "", ""); err != nil {
-		return g.block(ev.ToolName, systemBlockMessage(err.Error()), cmd)
-	}
 	return hook.Result{}
+}
+
+// actionRank orders a rule action by how restrictive it is.
+func actionRank(action string) int {
+	switch action {
+	case "deny":
+		return 3
+	case "ask":
+		return 2
+	case "allow":
+		return 1
+	}
+	return 0
+}
+
+// ruleDecision is the winning rule decision of one call, with the tool and the
+// input it was decided on: the wrapper (ExecuteExtraTool) or the tool it runs.
+type ruleDecision struct {
+	dec   intercept.Decision
+	tool  string
+	input []byte
+	ok    bool
+}
+
+// consider keeps the stricter decision; on a tie the first one stands. An ask
+// only an operator decides (HumanOnly) stays one whichever ask stands, so a
+// plain ask on the same call never hands it to Turbo.
+func (d *ruleDecision) consider(dec intercept.Decision, tool string, input []byte, ok bool) {
+	if !ok {
+		return
+	}
+	humanOnly := dec.Action == "ask" && dec.HumanOnly || d.ok && d.dec.Action == "ask" && d.dec.HumanOnly
+	if !d.ok || actionRank(dec.Action) > actionRank(d.dec.Action) {
+		d.dec, d.tool, d.input, d.ok = dec, tool, input, true
+	}
+	if d.dec.Action == "ask" && humanOnly {
+		d.dec.HumanOnly = true
+	}
 }
 
 // requestTargets asks for the approval of the targets no pin covers, waits for
@@ -235,7 +338,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 // ask was carried by a request this call created, so it needs no prompt of its
 // own.
 func (g *Guard) requestTargets(ctx context.Context, scope intercept.TargetScope, ev hook.Event, unpinned []intercept.TargetRequest, ask *intercept.Decision) (res intercept.TargetResult, merged bool) {
-	for pass := 0; pass < targetPasses; pass++ {
+	for range targetPasses {
 		if res = g.gate.RequestTargets(ctx, scope, ev.ToolName, ev.Input, unpinned, ask); res.Code != "" {
 			return res, merged
 		}
@@ -299,6 +402,10 @@ func systemBlockMessage(reason string) string {
 		"Reason: " + capBlockReason(reason) + ". This operation is forbidden."
 }
 
+// BlockMessage is systemBlockMessage for a caller outside the hook (the custom
+// tool test endpoint): a rule block reads the same there as it does to a model.
+func BlockMessage(reason string) string { return systemBlockMessage(reason) }
+
 // maxBlockReasonRunes bounds the reason a block message carries back to the
 // model. Rule messages are operator text and judge or target reasons can embed
 // command input, so a reason has no natural bound; 4000 runes keeps every
@@ -350,9 +457,7 @@ func (g *Guard) Attributions() map[string]int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
-	for k, v := range g.attrib {
-		out[k] = v
-	}
+	maps.Copy(out, g.attrib)
 	return out
 }
 

@@ -115,17 +115,17 @@ func (s *Server) runningTaskCount(excludeID string) int {
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false)
+	return s.admitTaskWhen(t, mode, false, false)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true)
+	return s.admitTaskWhen(t, "resume", true, false)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
+func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -141,6 +141,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
 	}
+	if t.localPauseIncomplete {
+		return false, errLocalPauseIncomplete
+	}
 	if !s.engine.beginTaskOperation(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
 	}
@@ -150,12 +153,26 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if isTerminalStatus(lifecycle.Status) {
 			return false, fmt.Errorf("a terminal task cannot be resumed")
 		}
-		if !lifecycle.Paused {
+		// Older sandbox failures (or a failed pause write) can leave only the
+		// Engine paused. Allow explicit recovery, but never treat the FIFO
+		// admission barrier as an operator-resumable pause.
+		if !lifecycle.Paused && (!s.engine.IsPaused(t.ID) || lifecycle.Queued) {
 			return false, fmt.Errorf("only a paused task can be resumed")
 		}
 		mode = s.resumeAdmissionMode(t)
 	}
 	wasTerminal := isTerminalStatus(lifecycle.Status)
+	if !wasTerminal && s.engine.isSettling(t.ID) {
+		return false, fmt.Errorf("task %s is settling and cannot be admitted", t.ID)
+	}
+	if blockTimeoutRevive && lifecycle.Status == "timeout" {
+		return false, fmt.Errorf("task %s is timed out and cannot be revived automatically", t.ID)
+	}
+	if wasTerminal {
+		if err := s.engine.checkPlanBudget(t.ID); err != nil {
+			return false, err
+		}
+	}
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
 	wasQueued := lifecycle.Queued
 	engineWasPaused := s.engine.IsPaused(t.ID)
@@ -209,6 +226,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
+	if wasPaused {
+		// Leaving a pause credits the paused interval onto deadline_at; the
+		// engine's cached deadline must follow or it still fires at the old one.
+		s.engine.refreshTaskDeadline(t)
+	}
 	if lifecycle.Status == "timeout" && status == "running" {
 		// ApplyTaskAdmission reset this timed-out run's persisted clock. Clear the
 		// matching Engine gates before either parking it in FIFO or starting work;
@@ -239,7 +261,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) && s.engine.ReadyFor(task) {
+		if task.ID != excludeID && lifecycle.Queued && !lifecycle.Paused && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) && s.engine.ReadyFor(task) {
 			return true
 		}
 	}
@@ -307,7 +329,7 @@ func (s *Server) reconcileConcurrency() {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
@@ -383,6 +405,19 @@ func (s *Server) reviveTask(t *Task) {
 	}
 }
 
+// reviveTaskFromAgent is the automatic revival callback for agent tools
+// (set_goals / add_intent via orchestration or mainagent). Unlike explicit UI
+// actions, it refuses to pull a timed-out task back to running, and shares the
+// in-flight settlement and run-budget exhaustion guards inside admitTaskWhen.
+func (s *Server) reviveTaskFromAgent(t *Task) {
+	if t == nil {
+		return
+	}
+	if _, err := s.admitTaskWhen(t, "resume", false, true); err != nil {
+		log.Printf("[revive] task %s skipped automatic agent revival: %v", t.ID, err)
+	}
+}
+
 // createGoals materializes the goal node(s) under the task root (rel objective)
 // through the LLM Goal Decomposer's structured set_goals tool call. It returns an
 // explicit error if the task has no goal or if the decomposer fails to submit at
@@ -405,7 +440,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed, err := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	decomposed, err := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), ssrfVerificationGuidance(s.m.pg), emit)
 	s.engine.EndLLMCall(t.ID)
 	if err != nil {
 		if errors.Is(err, agent.ErrGoalDecompositionNoProvider) {

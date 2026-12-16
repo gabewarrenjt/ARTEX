@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -39,6 +40,34 @@ func TestRecordCallPolicy(t *testing.T) {
 			t.Fatalf("state=%+v after an atomic 400, want clean (Pool.Complete policy)", st)
 		}
 	})
+	t.Run("atomic cancel keeps", func(t *testing.T) {
+		reg := seed(t)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		reg.RecordCall(cctx, 7, false, false, context.Canceled)
+		if st := reg.Get(7); st.Fails != 1 || st.Trips != 0 {
+			t.Fatalf("state=%+v after an atomic cancel, want the failure kept", st)
+		}
+	})
+	t.Run("atomic deadline exceeded keeps", func(t *testing.T) {
+		reg := NewRegistry(nil, nil)
+		reg.Trip(7, "status 402: no credit", true)
+		dctx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+		reg.RecordCall(dctx, 7, false, false, context.DeadlineExceeded)
+		if st := reg.Get(7); !st.Open() || st.Trips != 1 {
+			t.Fatalf("state=%+v after an atomic deadline exceeded, want open breaker kept", st)
+		}
+	})
+	t.Run("atomic cancelled ctx with non-context err keeps", func(t *testing.T) {
+		reg := seed(t)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		reg.RecordCall(cctx, 7, false, false, bad)
+		if st := reg.Get(7); st.Fails != 1 || st.Trips != 0 {
+			t.Fatalf("state=%+v after a cancelled ctx with non-context err, want the failure kept", st)
+		}
+	})
 	t.Run("stream non-failover keeps", func(t *testing.T) {
 		reg := seed(t)
 		reg.RecordCall(ctx, 7, true, false, bad)
@@ -48,7 +77,9 @@ func TestRecordCallPolicy(t *testing.T) {
 	})
 	t.Run("stream cancel keeps", func(t *testing.T) {
 		reg := seed(t)
-		reg.RecordCall(ctx, 7, true, false, context.Canceled)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		reg.RecordCall(cctx, 7, true, false, context.Canceled)
 		if st := reg.Get(7); st.Fails != 1 || st.Trips != 0 {
 			t.Fatalf("state=%+v after a cancel, want the failure kept", st)
 		}
@@ -116,4 +147,43 @@ func TestPoolFeedsRecordCallPolicy(t *testing.T) {
 			t.Fatalf("state=%+v after a committed failure, want clean", st)
 		}
 	})
+	t.Run("Complete cancel keeps breaker open", func(t *testing.T) {
+		a := &fakeProv{name: "a", errs: []error{context.Canceled}}
+		reg := NewRegistry(nil, nil)
+		reg.Trip(1, "status 402: no credit", true)
+		p := New([]*Member{member(1, "a", 10, a)}, reg)
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, _, _, err := p.Complete(cctx, llm.CompletionRequest{}); err == nil {
+			t.Fatal("cancelled Complete should return an error")
+		}
+		if st := reg.Get(1); !st.Open() || st.Trips != 1 {
+			t.Fatalf("state=%+v after cancelled Complete, want open breaker kept", st)
+		}
+	})
+}
+
+// A provider content/safety refusal fails over but must not move the profile's
+// health score: repeated refusals never bench an otherwise-healthy profile, and
+// a refusal does not clear a real failure already on record.
+func TestRecordCallContentPolicyNeutral(t *testing.T) {
+	ctx := context.Background()
+	refusal := fmt.Errorf(`openai: status 400: {"error":{"code":"cyber_policy","message":"flagged"}}`)
+
+	reg := NewRegistry(nil, nil)
+	for i := 0; i < 5; i++ {
+		if tripped, _ := reg.RecordCall(ctx, 9, false, false, refusal); tripped {
+			t.Fatalf("refusal #%d tripped the breaker; refusals must be health-neutral", i+1)
+		}
+	}
+	if st := reg.Get(9); st.Fails != 0 || st.Trips != 0 || st.Open() {
+		t.Fatalf("state=%+v after five content-policy refusals, want untouched", st)
+	}
+
+	// A refusal must leave a real failure already on record in place (no Pass).
+	reg.RecordCall(ctx, 9, false, false, fmt.Errorf("openai: status 500: down"))
+	reg.RecordCall(ctx, 9, false, false, refusal)
+	if st := reg.Get(9); st.Fails != 1 {
+		t.Fatalf("state=%+v, a refusal must not clear an existing failure", st)
+	}
 }

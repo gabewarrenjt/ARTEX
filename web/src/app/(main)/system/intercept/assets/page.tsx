@@ -2,9 +2,11 @@
 
 import * as React from "react";
 
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -18,7 +20,16 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { refreshQueries } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import type { AssetInterceptKind, AssetInterceptRule } from "@/lib/types";
+
+import {
+  assetInterceptPageReducer,
+  initialAssetInterceptPageState,
+  type RuleForm,
+} from "./_state/asset-intercept-page.reducer";
 
 // ---- kind metadata ----
 
@@ -26,6 +37,7 @@ const KIND_OPTIONS: { value: AssetInterceptKind; label: string; group: string; p
   { value: "exact_domain", label: t("Domain (exact)"), group: "Exact match", placeholder: "example.gov.cn" },
   { value: "exact_ip", label: t("IP (exact)"), group: "Exact match", placeholder: "203.0.113.10" },
   { value: "exact_url", label: t("URL (exact)"), group: "Exact match", placeholder: "https://example.gov.cn/login" },
+  { value: "domain_suffix", label: t("Domain (suffix)"), group: "Exact match", placeholder: "example.gov.cn" },
   { value: "fuzzy_domain", label: t("Domain (fuzzy)"), group: "Fuzzy match", placeholder: ".gov.cn" },
   { value: "fuzzy_ip", label: t("IP (fuzzy)"), group: "Fuzzy match", placeholder: "203.0.113." },
   { value: "fuzzy_url", label: t("URL (fuzzy)"), group: "Fuzzy match", placeholder: "/admin" },
@@ -67,17 +79,6 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
-// ---- form state ----
-
-type RuleForm = {
-  enabled: boolean;
-  kind: AssetInterceptKind;
-  pattern: string;
-  note: string;
-};
-
-const defaultForm = (): RuleForm => ({ enabled: true, kind: "fuzzy_domain", pattern: "", note: "" });
-
 // Light frontend validation (matching the backend: only exact_ip / cidr get format checks, the rest is left to the backend).
 function frontValidate(form: RuleForm): string | null {
   const p = form.pattern.trim();
@@ -91,74 +92,67 @@ function frontValidate(form: RuleForm): string | null {
 // ---- page ----
 
 export default function AssetInterceptPage() {
-  const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [open, setOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState<AssetInterceptRule | null>(null);
-  const [form, setForm] = React.useState<RuleForm>(defaultForm());
-  const [saving, setSaving] = React.useState(false);
+  const [state, dispatch] = React.useReducer(assetInterceptPageReducer, initialAssetInterceptPageState);
+  const { open, editing, form } = state.editor;
 
-  const load = React.useCallback(async () => {
-    try {
-      setRules(await api.assetInterceptRules());
-    } catch {
-      toast.error(t("Failed to load asset interception rules"));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const queryClient = useQueryClient();
+  const rulesQuery = useQuery({
+    queryKey: queryKeys.assetInterceptRules(),
+    queryFn: () => api.assetInterceptRules(),
+  });
+  const rules = rulesQuery.data ?? [];
+  const loading = rulesQuery.isPending;
+  const rulesRead = useReadState(queryKeys.assetInterceptRules());
+  const rulesFresh = rulesRead.fresh;
+  const reload = () => void refreshQueries(queryClient, { queryKey: queryKeys.assetInterceptRules() });
 
+  const save = useMutation({
+    mutationFn: async ({ id, payload }: { id: number | null; payload: RuleForm }) => {
+      if (id !== null) await api.updateAssetInterceptRule(id, payload);
+      else await api.createAssetInterceptRule(payload);
+    },
+    onSuccess: (_, { id }) => {
+      toast.success(id !== null ? t("Rule updated") : t("Rule created"));
+      if (id === null) draft.current = null;
+      dispatch({ type: "editorOpenChanged", open: false });
+      reload();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const saving = save.isPending;
+
+  const draft = React.useRef<RuleForm | null>(null);
   React.useEffect(() => {
-    load();
-  }, [load]);
-
-  function set(patch: Partial<RuleForm>) {
-    setForm((f) => ({ ...f, ...patch }));
-  }
+    if (open && !editing) draft.current = form;
+  }, [open, editing, form]);
 
   function openNew() {
-    setEditing(null);
-    setForm(defaultForm());
-    setOpen(true);
+    dispatch({ type: "newRuleOpened" });
+    if (draft.current) dispatch({ type: "formFieldChanged", patch: draft.current });
   }
 
-  function openEdit(rule: AssetInterceptRule) {
-    setEditing(rule);
-    setForm({ enabled: rule.enabled, kind: rule.kind, pattern: rule.pattern, note: rule.note });
-    setOpen(true);
-  }
-
-  async function handleSave() {
+  function handleSave() {
+    if (editing && !rulesFresh) return;
     const err = frontValidate(form);
     if (err) {
       toast.error(err);
       return;
     }
-    const payload = { ...form, pattern: form.pattern.trim() };
-    setSaving(true);
-    try {
-      if (editing) {
-        await api.updateAssetInterceptRule(editing.id, payload);
-        toast.success(t("Rule updated"));
-      } else {
-        await api.createAssetInterceptRule(payload);
-        toast.success(t("Rule created"));
-      }
-      setOpen(false);
-      load();
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setSaving(false);
-    }
+    save.mutate({ id: editing?.id ?? null, payload: { ...form, pattern: form.pattern.trim() } });
   }
 
   async function handleDelete(rule: AssetInterceptRule) {
-    if (!window.confirm(t("Are you sure you want to delete asset interception rule \"{pattern}\"?", { pattern: rule.pattern }))) return;
+    if (!rulesRead.seen) return;
+    if (
+      !window.confirm(
+        t('Are you sure you want to delete asset interception rule "{pattern}"?', { pattern: rule.pattern }),
+      )
+    )
+      return;
     try {
       await api.deleteAssetInterceptRule(rule.id);
       toast.success(t("Rule deleted"));
-      load();
+      reload();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -167,7 +161,7 @@ export default function AssetInterceptPage() {
   async function handleToggle(rule: AssetInterceptRule) {
     try {
       await api.toggleAssetInterceptRule(rule.id, !rule.enabled);
-      load();
+      reload();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -183,14 +177,18 @@ export default function AssetInterceptPage() {
         <div>
           <h1 className="text-lg font-semibold leading-tight">{t("Asset interception")}</h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            {t("Global asset blocklist: matching domains / IPs / URLs / networks are intercepted; no operations run against them")}
+            {t(
+              "Global asset blocklist: matching domains / IPs / URLs / networks are intercepted; no operations run against them",
+            )}
           </p>
         </div>
       </div>
 
       <div className="flex items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
-          {t("Supports exact and fuzzy matching for domains / IPs / URLs, plus CIDR networks; ships with built-in fuzzy blocks for government (.gov / .gov.cn) and education (.edu / .edu.cn) sites")}
+          {t(
+            "Supports exact and fuzzy matching for domains / IPs / URLs, plus CIDR networks; ships with built-in fuzzy blocks for government (.gov / .gov.cn) and education (.edu / .edu.cn) sites",
+          )}
         </p>
         <Button onClick={openNew} size="sm" className="shrink-0">
           <PlusIcon className="h-4 w-4" />
@@ -200,7 +198,11 @@ export default function AssetInterceptPage() {
 
       <Card>
         <CardContent className="p-0">
-          {loading ? (
+          {!rulesRead.seen && rulesQuery.isError ? (
+            <div className="p-6">
+              <ReadErrorNotice error={rulesQuery.error} onRetry={reload} />
+            </div>
+          ) : loading ? (
             <p className="p-6 text-sm text-muted-foreground">{t("Loading…")}</p>
           ) : rules.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
@@ -248,13 +250,20 @@ export default function AssetInterceptPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-end gap-0.5">
-                        <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="h-7 w-7"
+                          onClick={() => dispatch({ type: "editRuleOpened", rule })}
+                          disabled={!rulesFresh}
+                        >
                           <PencilIcon className="h-3.5 w-3.5" />
                         </Button>
                         <Button
                           size="icon"
                           variant="ghost"
                           className="h-7 w-7 text-destructive hover:text-destructive"
+                          disabled={!rulesRead.seen}
                           onClick={() => handleDelete(rule)}
                         >
                           <Trash2Icon className="h-3.5 w-3.5" />
@@ -270,16 +279,21 @@ export default function AssetInterceptPage() {
       </Card>
 
       {/* editor sheet */}
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={(next) => dispatch({ type: "editorOpenChanged", open: next })}>
         <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
           <SheetHeader className="border-b px-6 py-4">
             <SheetTitle>{editing ? t("Edit asset interception rule") : t("Create asset interception rule")}</SheetTitle>
-            <SheetDescription className="text-xs">{t("Target assets matching this rule are intercepted globally")}</SheetDescription>
+            <SheetDescription className="text-xs">
+              {t("Target assets matching this rule are intercepted globally")}
+            </SheetDescription>
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
             <Field label={t("Match type")}>
-              <Select value={form.kind} onValueChange={(v) => set({ kind: v as AssetInterceptKind })}>
+              <Select
+                value={form.kind}
+                onValueChange={(v) => dispatch({ type: "formFieldChanged", patch: { kind: v as AssetInterceptKind } })}
+              >
                 <SelectTrigger>
                   <SelectValue />
                 </SelectTrigger>
@@ -313,7 +327,7 @@ export default function AssetInterceptPage() {
               <Input
                 placeholder={placeholder}
                 value={form.pattern}
-                onChange={(e) => set({ pattern: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { pattern: e.target.value } })}
               />
             </Field>
 
@@ -321,7 +335,7 @@ export default function AssetInterceptPage() {
               <Textarea
                 placeholder={t("Describe what this rule is for")}
                 value={form.note}
-                onChange={(e) => set({ note: e.target.value })}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { note: e.target.value } })}
                 rows={2}
                 className="resize-none"
               />
@@ -330,7 +344,11 @@ export default function AssetInterceptPage() {
             <Separator />
 
             <div className="flex items-center gap-3">
-              <Switch id="asset-rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
+              <Switch
+                id="asset-rule-enabled"
+                checked={form.enabled}
+                onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { enabled: v } })}
+              />
               <Label htmlFor="asset-rule-enabled" className="cursor-pointer">
                 {t("Enable this rule")}
               </Label>
@@ -338,10 +356,16 @@ export default function AssetInterceptPage() {
           </div>
 
           <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
-            <Button variant="outline" onClick={() => setOpen(false)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                if (!editing) draft.current = null;
+                dispatch({ type: "editorOpenChanged", open: false });
+              }}
+            >
               {t("Cancel")}
             </Button>
-            <Button onClick={handleSave} disabled={saving}>
+            <Button onClick={handleSave} disabled={saving || (editing !== null && !rulesFresh)}>
               {saving ? t("Saving…") : t("Save")}
             </Button>
           </SheetFooter>

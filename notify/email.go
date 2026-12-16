@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/mail"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,10 +60,8 @@ func (emailChannel) Validate(cfg map[string]any) error {
 	if len(cfgStrings(cfg, "to")) == 0 {
 		return errors.New("at least one recipient address is required")
 	}
-	for _, rcpt := range cfgStrings(cfg, "to") {
-		if hasLineBreak(rcpt) {
-			return errors.New("recipient address must not contain line breaks")
-		}
+	if slices.ContainsFunc(cfgStrings(cfg, "to"), hasLineBreak) {
+		return errors.New("recipient address must not contain line breaks")
 	}
 	if _, err := senderAddress(cfgString(cfg, "from")); err != nil {
 		return err
@@ -166,7 +165,7 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 // can also be used to probe ports. The dial phase is the final enforcement
 // point and also covers DNS rebinding.
 func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.Client, error) {
-	d := &net.Dialer{Timeout: emailDialTimeout, Control: blockInternalDial}
+	d := deliveryDialer(addr, emailDialTimeout)
 	var conn net.Conn
 	var err error
 	if implicitTLS {
@@ -236,10 +235,8 @@ func buildEmailMessage(from string, to []string, m Message) (string, error) {
 	if hasLineBreak(from) {
 		return "", errors.New("sender address must not contain line breaks")
 	}
-	for _, rcpt := range to {
-		if hasLineBreak(rcpt) {
-			return "", errors.New("recipient address must not contain line breaks")
-		}
+	if slices.ContainsFunc(to, hasLineBreak) {
+		return "", errors.New("recipient address must not contain line breaks")
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\r\n", from)
